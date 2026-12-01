@@ -65,9 +65,10 @@ def _hash_stream(source: BinaryIO, copy_to: Optional[BinaryIO] = None) -> tuple[
 
 
 class BlobStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, create: bool = True):
         self.directory = Path(root) / "blobs" / "sha256"
-        self.directory.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.directory.mkdir(parents=True, exist_ok=True)
 
     def ingest_file(self, source: Path, expected_sha256: Optional[str] = None) -> BlobRecord:
         with Path(source).open("rb") as stream:
@@ -152,7 +153,7 @@ _Pointer = tuple[str, ...]
 
 
 def _public_schema(value: Any, refs: set[tuple[_Pointer, _Pointer]],
-                   path: _Pointer = (), resource: _Pointer = ()) -> Any:
+                   path: _Pointer = (), resource: _Pointer = (), *, fixed_dialect: bool = False) -> Any:
     if isinstance(value, dict):
         public = {}
         if isinstance(value.get("$id"), str) and value["$id"].split("#", 1)[0]:
@@ -165,21 +166,24 @@ def _public_schema(value: Any, refs: set[tuple[_Pointer, _Pointer]],
             if key not in _PUBLIC_KEYWORDS and not key.startswith("$"):
                 continue
             if key in _SUBSCHEMA_MAPS and isinstance(item, dict):
-                public[key] = {name: _public_schema(schema, refs, (*path, key, name), resource)
+                public[key] = {name: _public_schema(schema, refs, (*path, key, name), resource, fixed_dialect=fixed_dialect)
                                for name, schema in item.items()}
+            elif key == "$schema" and fixed_dialect:
+                # Validator descent otherwise reselects the dialect at nested resources.
+                public[key] = "https://json-schema.org/draft/2020-12/schema"
             elif key in _LITERAL_KEYWORDS:
                 public[key] = item
             else:
-                public[key] = _public_schema(item, refs, (*path, key), resource)
+                public[key] = _public_schema(item, refs, (*path, key), resource, fixed_dialect=fixed_dialect)
         return public
     if isinstance(value, (list, tuple)):
-        return [_public_schema(item, refs, (*path, str(i)), resource) for i, item in enumerate(value)]
+        return [_public_schema(item, refs, (*path, str(i)), resource, fixed_dialect=fixed_dialect) for i, item in enumerate(value)]
     return value
 
 
-def _normalize_json_schema(value: dict) -> dict:
+def _normalize_json_schema(value: dict, *, fixed_dialect: bool = False) -> dict:
     pending: set[tuple[_Pointer, _Pointer]] = set()
-    public = _public_schema(value, pending)
+    public = _public_schema(value, pending, fixed_dialect=fixed_dialect)
     targets = {}
     while pending:
         resource, path = pending.pop()
@@ -195,7 +199,7 @@ def _normalize_json_schema(value: dict) -> dict:
                 raise ValueError("unresolved local schema reference")
         if not isinstance(target, (dict, bool)):
             raise ValueError("local schema reference must target a schema")
-        targets[path] = _public_schema(target, pending, path, resource)
+        targets[path] = _public_schema(target, pending, path, resource, fixed_dialect=fixed_dialect)
 
     # Restore just the referenced paths, including array positions. Parents go first
     # so a reference into a custom namespace inside another target survives as well.

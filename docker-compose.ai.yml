@@ -3,6 +3,9 @@ services:
     extends:
       file: docker-compose.lite.yml
       service: lilies-appliance
+    build:
+      args:
+        INSTALL_AI_EXTRAS: "1"
     environment:
       LILIES_MODEL_ALLOWED_ENDPOINTS: http://lilies-model-host:8000
       LILIES_MODEL_BLOB_DIR: /models/blobs/sha256

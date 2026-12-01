@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import stat
 import re
 from collections import deque
 from dataclasses import dataclass
@@ -241,7 +243,7 @@ class LlmStepConfig(_ManifestModel):
     def validate_contract(self) -> LlmStepConfig:
         canonical_contract_hash(self.context_policy, [], self.output_schema)
         try:
-            jsonschema.validators.validator_for(self.output_schema).check_schema(self.output_schema)
+            jsonschema.Draft202012Validator.check_schema(self.output_schema)
         except jsonschema.SchemaError:
             raise ValueError("invalid llm_step output schema") from None
         if self.output_field is not None and self.source_step is None:
@@ -459,6 +461,31 @@ def _contained_path(path: Path, directory: Path, *, strict: bool = True) -> Path
     if target == directory or not target.is_relative_to(directory):
         raise ValueError(f"{path} resolves outside {directory}")
     return target
+
+
+def compute_package_digest(package_dir: Path, *, expected_manifest: Optional[str] = None) -> str:
+    """Fingerprint the complete executable contract, including filenames."""
+    root = Path(package_dir)
+    files = []
+    pending = [root / name for name in ("steps", "prompts") if (root / name).exists()
+               or (root / name).is_symlink()]
+    pending.append(root / "manifest.json")
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("linked executable package entry")
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+        elif stat.S_ISREG(info.st_mode):
+            files.append(path)
+        else:
+            raise ValueError("invalid executable package entry")
+    entries = sorted((path.relative_to(root).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
+                     for path in files)
+    if expected_manifest is not None and ("manifest.json", expected_manifest) not in entries:
+        raise ResumeIntegrityError("package manifest changed")
+    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
 def load_package(package_dir: Path, *, expected_sha256: Optional[str] = None) -> LoadedPackage:

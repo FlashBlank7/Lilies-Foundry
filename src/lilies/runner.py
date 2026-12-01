@@ -30,7 +30,7 @@ from .environment import ConnectorBinding, EnvironmentStore, reject_secret
 from .http_step import AmbiguousHttpOutcomeError, HttpDisconnectError, HttpStepExecutor
 from .manifest import (
     ColumnMappingSchema, ColumnSpec, GateStepConfig, HttpStepConfig, InputFormConfig, LoadedPackage,
-    LlmStepConfig, NodeType, ParameterSpec, PythonStepConfig, ResumeIntegrityError, WorkflowNode, load_package,
+    LlmStepConfig, NodeType, ParameterSpec, PythonStepConfig, ResumeIntegrityError, WorkflowNode, compute_package_digest, load_package,
 )
 from .model_host import (ContractHashMismatchError, LiliesModelHost, ModelOutputError, ModelRegistry,
                          ModelUnavailableError, evaluate_contract_health)
@@ -950,7 +950,10 @@ class WorkflowRunner:
                     parent_run_id: Optional[str] = None, reviews: Optional[dict[int, tuple[str, Record]]] = None,
                     expected_sha256: Optional[str] = None, replay: Optional[Record] = None,
                     background: bool = False) -> tuple[str, Callable[[], RunResult]]:
-        package = load_package(request.package_dir, expected_sha256=expected_sha256)
+        package = load_package(request.package_dir)
+        package_digest = compute_package_digest(package.package_dir, expected_manifest=package.manifest_sha256)
+        if expected_sha256 is not None and expected_sha256 != package_digest:
+            raise ResumeIntegrityError("package content changed")
         manifest = package.manifest
         run_id = uuid.uuid4().hex if request.run_id is None else request.run_id
         if (not re.fullmatch(r"[\w-][\w.-]*", run_id) or run_id.endswith(".")
@@ -980,7 +983,7 @@ class WorkflowRunner:
             reject_secret([snapshot, run_id, str(package.package_dir), manifest.model_dump(mode="json")], secret)
         claim_token = uuid.uuid4().hex
         self.db.create_run(run_id, manifest.package_id, manifest.version, self.sandbox.config.mode.value,
-                           status="running", manifest_sha256=package.manifest_sha256,
+                           status="running", manifest_sha256=package_digest,
                            package_dir=str(package.package_dir), request_snapshot=snapshot, claim_token=claim_token,
                            parent_run_id=parent_run_id, reviews=reviews)
 
@@ -997,7 +1000,7 @@ class WorkflowRunner:
         snapshot = parent["request_snapshot"]
         if parent["status"] in ("pending", "running") or not snapshot:
             raise ResumeConflictError("review requires a finished run with a frozen intake snapshot")
-        package = load_package(Path(parent["package_dir"]), expected_sha256=parent["manifest_sha256"])
+        package = self._saved_package(parent)
         checkpoints = self.db.checkpoints(run_id)
         replay, versions = {}, {}
         origins: dict[str, dict[str, set[str]]] = {}
@@ -1055,7 +1058,7 @@ class WorkflowRunner:
         request = RunRequest(package_dir=package.package_dir, inputs=snapshot["inputs"], params=snapshot["params"],
                              column_mappings=snapshot["column_mappings"], sheet_selections=snapshot.get("sheet_selections", {}),
                              output_dir=snapshot["output_dir"])
-        return self.prepare_run(request, parent_run_id=run_id, reviews=versions, expected_sha256=package.manifest_sha256,
+        return self.prepare_run(request, parent_run_id=run_id, reviews=versions, expected_sha256=parent["manifest_sha256"],
                                 replay=replay, background=background)
 
     @staticmethod
@@ -1071,6 +1074,17 @@ class WorkflowRunner:
         with self.db.worker_lease(run_id, claim_token):
             return self._resume_claimed(run_id, on_event)
 
+    @staticmethod
+    def _saved_package(saved):
+        root = Path(saved["package_dir"])
+        try:
+            package = load_package(root)
+            if compute_package_digest(root, expected_manifest=package.manifest_sha256) == saved["manifest_sha256"]:
+                return package
+        except (OSError, ValueError) as exc:
+            raise ResumeIntegrityError("package content changed") from exc
+        raise ResumeIntegrityError("package content changed or snapshot predates content verification")
+
     def _resume_claimed(self, run_id: str, on_event: Optional[Callable[[Record], None]]) -> RunResult:
         bindings = {}
         try:
@@ -1078,7 +1092,7 @@ class WorkflowRunner:
             snapshot = saved["request_snapshot"]
             if not snapshot or saved["executor_mode"] != self.sandbox.config.mode.value:
                 raise ResumeIntegrityError("missing snapshot or executor mode changed")
-            package = load_package(Path(saved["package_dir"]), expected_sha256=saved["manifest_sha256"])
+            package = self._saved_package(saved)
             try:
                 bindings = self.environment.bindings(package.manifest.connector_slots)
             except ValueError:

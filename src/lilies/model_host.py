@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import math
+import re
 import json
 import os
 import sqlite3
 import tempfile
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path, PureWindowsPath
@@ -15,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator, model_validator
 
-from .cas import BlobStore, canonical_contract_hash, validate_sha256
+from .cas import BlobStore, _normalize_json_schema, canonical_contract_hash, validate_sha256
 from .db import Database, _decode, _json, _now
 from .environment import canonical, reject_secret
 
@@ -84,7 +89,7 @@ Digest = Annotated[str, Field(min_length=64, max_length=64, pattern="^[0-9a-f]{6
 
 class ModelRegistration(_Strict):
     model_id: Name
-    provider_kind: Literal["openai_compatible", "vllm", "llama_cpp", "mock"]
+    provider_kind: Literal["openai_compatible", "vllm", "llama_cpp", "mock", "local_safetensors"]
     endpoint_url: Optional[str] = None
     served_model_name: str = Field(min_length=1)
     auth_secret_ref: Optional[Annotated[str, Field(pattern=r"^env:[A-Za-z_][A-Za-z0-9_]*$")]] = None
@@ -97,7 +102,10 @@ class ModelRegistration(_Strict):
 
     @model_validator(mode="after")
     def require_endpoint(self):
-        if self.provider_kind != "mock" and not self.endpoint_url:
+        if self.provider_kind == "local_safetensors":
+            if not self.base_blob_sha256 or self.endpoint_url or self.auth_secret_ref:
+                raise ValueError("local model requires a base blob and no endpoint credentials")
+        elif self.provider_kind != "mock" and not self.endpoint_url:
             raise ValueError("model endpoint is required")
         return self
 
@@ -151,40 +159,72 @@ class ModelRegistry:
         fixture = os.getenv("LILIES_MOCK_RESPONSES_FILE")
         if model.provider_kind == "mock" and not isinstance(model, MockModelRegistration) and fixture:
             model = MockModelRegistration(**model.model_dump(), mock_responses=_json_value(Path(fixture).read_bytes()))
-        responses = _json(model.mock_responses) if isinstance(model, MockModelRegistration) else None
         if model.base_blob_sha256:
-            self.blob_store.resolve(model.base_blob_sha256, verify=True)
+            path = self.blob_store.resolve(model.base_blob_sha256, verify=True)
+            if model.provider_kind == "local_safetensors":
+                load_projection_base(path)
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("SELECT 1 FROM registered_adapters WHERE slot_name=?", (model.model_id,)).fetchone():
-                raise ValueError("model identifier conflicts with an adapter slot")
-            try:
-                conn.execute("INSERT INTO registered_models(model_id,provider_kind,endpoint_url,served_model_name,"
-                             "auth_secret_ref,base_blob_sha256,created_at,mock_responses_json) VALUES "
-                             "(:model_id,:provider_kind,:endpoint_url,:served_model_name,:auth_secret_ref,"
-                             ":base_blob_sha256,:created_at,:responses)",
-                             dict(model.model_dump(), created_at=_now(), responses=responses))
-            except sqlite3.IntegrityError:
-                raise ValueError("model already registered") from None
+            self.insert_model(conn, model)
         return model
 
+    @staticmethod
+    def insert_model(conn, model):
+        if model.provider_kind == "local_safetensors":
+            ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='registered_models'").fetchone()[0]
+            if "'local_safetensors'" not in ddl:
+                # Preserve the legacy table and its children together under the same writer lock.
+                conn.execute("ALTER TABLE registered_adapters RENAME TO adapters_before_local")
+                adapter_ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='adapters_before_local'").fetchone()[0]
+                conn.execute("ALTER TABLE registered_models RENAME TO models_before_local")
+                conn.execute(ddl.replace("'llama_cpp','mock'", "'llama_cpp','mock','local_safetensors'"))
+                conn.execute("INSERT INTO registered_models SELECT * FROM models_before_local")
+                conn.execute(adapter_ddl.replace('"adapters_before_local"', 'registered_adapters', 1))
+                conn.execute("INSERT INTO registered_adapters SELECT * FROM adapters_before_local")
+                conn.execute("DROP TABLE adapters_before_local")
+                conn.execute("DROP TABLE models_before_local")
+        if conn.execute("SELECT 1 FROM registered_adapters WHERE slot_name=?", (model.model_id,)).fetchone():
+            raise ValueError("model identifier conflicts with an adapter slot")
+        responses = _json(model.mock_responses) if isinstance(model, MockModelRegistration) else None
+        try:
+            conn.execute("INSERT INTO registered_models(model_id,provider_kind,endpoint_url,served_model_name,"
+                         "auth_secret_ref,base_blob_sha256,created_at,mock_responses_json) VALUES "
+                         "(:model_id,:provider_kind,:endpoint_url,:served_model_name,:auth_secret_ref,"
+                         ":base_blob_sha256,:created_at,:responses)",
+                         dict(model.model_dump(), created_at=_now(), responses=responses))
+        except sqlite3.IntegrityError:
+            raise ValueError("model already registered") from None
+
     def bind_adapter(self, adapter: AdapterRegistration):
-        self.blob_store.resolve(adapter.blob_sha256, verify=True)
+        path = self.blob_store.resolve(adapter.blob_sha256, verify=True)
+        with self.db.connect(read_only=True) as conn:
+            base = conn.execute("SELECT provider_kind,base_blob_sha256 FROM registered_models WHERE model_id=?",
+                                (adapter.base_model_id,)).fetchone()
+        if base and base["provider_kind"] == "local_safetensors":
+            config = (adapter.adapter_metadata or {}).get("adapter_config", {})
+            if not isinstance(config, dict) or config.get("base_blob_sha256") != base["base_blob_sha256"]:
+                raise ValueError("adapter was trained against a different base")
+            weights, _ = load_projection_base(self.blob_store.resolve(base["base_blob_sha256"]))
+            load_adapter_weights(path, config, weights["head.weight"].shape[1])
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("SELECT 1 FROM registered_models WHERE model_id=?", (adapter.slot_name,)).fetchone():
-                raise ValueError("adapter slot conflicts with a model identifier")
-            base = conn.execute("SELECT served_model_name FROM registered_models WHERE model_id=?",
-                                (adapter.base_model_id,)).fetchone()
-            if base is None or base[0] == adapter.adapter_id:
-                raise ValueError("adapter requires a registered base with a distinct served name")
-            try:
-                conn.execute("INSERT INTO registered_adapters VALUES (?,?,?,?,?,?,?)",
-                             (adapter.adapter_id, adapter.slot_name, adapter.base_model_id, adapter.blob_sha256,
-                              adapter.expected_contract_hash, _json(adapter.adapter_metadata), _now()))
-            except sqlite3.IntegrityError:
-                raise ValueError("unknown base model or duplicate adapter binding") from None
+            self.insert_adapter(conn, adapter)
         return adapter
+
+    @staticmethod
+    def insert_adapter(conn, adapter):
+        if conn.execute("SELECT 1 FROM registered_models WHERE model_id=?", (adapter.slot_name,)).fetchone():
+            raise ValueError("adapter slot conflicts with a model identifier")
+        base = conn.execute("SELECT served_model_name FROM registered_models WHERE model_id=?",
+                            (adapter.base_model_id,)).fetchone()
+        if base is None or base[0] == adapter.adapter_id:
+            raise ValueError("adapter requires a registered base with a distinct served name")
+        try:
+            conn.execute("INSERT INTO registered_adapters VALUES (?,?,?,?,?,?,?)",
+                         (adapter.adapter_id, adapter.slot_name, adapter.base_model_id, adapter.blob_sha256,
+                          adapter.expected_contract_hash, _json(adapter.adapter_metadata), _now()))
+        except sqlite3.IntegrityError:
+            raise ValueError("unknown base model or duplicate adapter binding") from None
 
     def list_models(self) -> dict:
         with self.db.connect(read_only=True) as conn:
@@ -242,6 +282,12 @@ class _OfflineResolver(jsonschema.RefResolver):
         raise ValueError("schema references must resolve locally")
 
 
+def output_validator(schema):
+    jsonschema.Draft202012Validator.check_schema(schema)
+    public = _normalize_json_schema(schema, fixed_dialect=True)
+    return jsonschema.Draft202012Validator(public, resolver=_OfflineResolver.from_schema(public))
+
+
 def _prepare_vllm_layout(db: Database, root: Path, binding: ModelBinding) -> None:
     """Publish the local resolver's PEFT filenames without duplicating the CAS weights."""
     adapter = binding.adapter
@@ -292,6 +338,299 @@ def _prepare_vllm_layout(db: Database, root: Path, binding: ModelBinding) -> Non
         replacement.unlink(missing_ok=True)
 
 
+def _legacy_projection_features(row, dimension):
+    """Signed feature hashing over JSON paths, text n-grams and collection sizes."""
+    values = [0.] * dimension
+
+    def add(path, token, weight):
+        digest = hashlib.sha256(canonical([path, token]).encode()).digest()
+        index = int.from_bytes(digest[:8], "big") % dimension
+        values[index] += weight if digest[8] & 1 else -weight
+
+    def visit(value, path):
+        if isinstance(value, dict):
+            for key, child in sorted(value.items()):
+                visit(child, (*path, key))
+        elif isinstance(value, list):
+            add(path, ["length", len(value)], 4)
+            for index, child in enumerate(value):
+                visit(child, (*path, index))
+        else:
+            add(path, value, 1)
+            if isinstance(value, str):
+                grams = {value[i:i+n] for n in (1, 2, 3) for i in range(len(value) - n + 1)}
+                weight = 1 / math.sqrt(max(1, len(grams)))
+                for gram in sorted(grams):
+                    add(path, gram, weight)
+    visit(row, ())
+    # Relational features survive changes in document identifiers and wording.
+    if isinstance(row, dict):
+        queries = {k: v for k, v in row.items() if isinstance(v, str)}
+        for key, entries in row.items():
+            if not isinstance(entries, list):
+                continue
+            for index, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    continue
+                for field, passage in entry.items():
+                    if not isinstance(passage, str):
+                        continue
+                    for query_key, query in queries.items():
+                        for n in (2, 3):
+                            overlap = sum(g in passage for g in
+                                          {query[i:i+n] for i in range(len(query) - n + 1)})
+                            add((key, index, field, query_key, n), min(overlap, 4), 1)
+    add((), None, 1)
+    return values
+
+
+def _identifier_key(key):
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).casefold()
+    return re.split("[-_]", words)[-1] in {"id", "guid", "uuid"}
+
+
+def _projection_text(value):
+    text = unicodedata.normalize("NFKC", value).casefold()
+    # Mask serials in free text too, before measuring relative field lengths.
+    serial = r"(?<![a-z0-9])(?=[a-z0-9_.-]*\d)[a-z0-9]+(?:[_.-][a-z0-9]+)*(?![a-z0-9])"
+    return re.sub(serial, " ", text, flags=re.ASCII).strip()
+
+
+def _text_grams(text, max_size=3):
+    words = re.findall(r"[^\W_]+", text)
+    return [Counter(word[i:i+n] for word in words for i in range(len(word) - n + 1))
+            for n in range(1, max_size + 1)]
+
+
+def _text_fields(obj):
+    return {key: _projection_text(value) for key, value in sorted(obj.items())
+            if isinstance(value, str) and not _identifier_key(key)}
+
+
+def projection_features(row, dimension, version=2):
+    """Encode text frequencies, collection structure and query-to-item similarity."""
+    if version == 1:
+        return _legacy_projection_features(row, dimension)
+    if version not in (2, 3):
+        raise ValueError("unknown projection feature version")
+    rich = version == 3
+    max_size = 4 if rich else 3
+    vector = [0.] * dimension
+
+    def add(path, token, weight):
+        digest = hashlib.sha256(canonical([path, token]).encode()).digest()
+        index = int.from_bytes(digest[:8], "big") % dimension
+        vector[index] += weight if digest[8] & 1 else -weight
+
+    def encode(path, groups, strength):
+        for group in groups:
+            norm = math.sqrt(sum(count * count for count in group.values())) or 1.
+            for token, count in sorted(group.items()):
+                add(path, token, strength * count / norm)
+
+    def compare(path, queries, entries):
+        similarities = {}
+        best_matches = {}
+        for index, item in enumerate(entries):
+            if isinstance(item, dict):
+                fields = _text_fields(item)
+            elif rich and isinstance(item, str):
+                fields = {None: _projection_text(item)}
+            else:
+                continue
+            for field, text in fields.items():
+                reference = _text_grams(text, max_size)
+                for key, (grams, strength) in queries.items():
+                    match = 0.
+                    for n, (a, b) in enumerate(zip(grams, reference), 1):
+                        dot = sum(count * b[token] for token, count in a.items())
+                        norm = math.sqrt(sum(v*v for v in a.values()) * sum(v*v for v in b.values()))
+                        cosine = dot / norm if norm else 0.
+                        if norm:
+                            weight = 2 * strength * cosine if rich else 2 * strength * dot / norm
+                            add((*path, index, field, key), ["cos", n], weight)
+                        if rich and n <= 2:
+                            coverage = sum(count for token, count in a.items() if b[token]) / (sum(a.values()) or 1)
+                            add((*path, index, field, key), ["coverage", n], 2 * strength * coverage)
+                            similarities.setdefault((field, key, n), []).append((cosine, coverage))
+                            match += cosine + coverage
+                    if rich and match > best_matches.get((field, key), 0.):
+                        best_matches[field, key] = match
+        for (field, key, n), scores in similarities.items():
+            strength = queries[key][1]
+            for metric, values in zip(("cos", "coverage"), zip(*scores)):
+                add((*path, field, key), ["max", metric, n], 2 * strength * max(values))
+                add((*path, field, key), ["mean", metric, n], 2 * strength * sum(values) / len(values))
+        # Couple query grams to the strongest matching item, independent of its slot.
+        for (field, key), match in best_matches.items():
+            grams, strength = queries[key]
+            encode((*path, field, key, "match"), grams[:2], strength * match / 4)
+
+    def visit(value, path, in_array=False):
+        if isinstance(value, dict):
+            fields = _text_fields(value)
+            longest = max(map(len, fields.values()), default=0) or 1
+            queries = {}
+            for key, text in fields.items():
+                strength = len(text) / longest
+                grams = _text_grams(text, max_size)
+                queries[key] = (grams, strength)
+                weight = strength if in_array else 2 * strength
+                if rich and in_array:
+                    weight *= 0.5
+                encode((*path, key), grams, weight)
+                phrases = re.findall(r"[^,，。；;:：！？!?\n]+", text)
+                if not in_array and len(phrases) > 1:
+                    encode((*path, key, "end"), _text_grams(phrases[-1], max_size), weight)
+            for key, child in sorted(value.items()):
+                if isinstance(child, str) or _identifier_key(key):
+                    continue
+                visit(child, (*path, key), in_array)
+                if isinstance(child, list):
+                    compare((*path, key), queries, child)
+        elif isinstance(value, list):
+            add(path, ["empty", not value], 1.)
+            if rich:
+                add(path, ["count"], math.log1p(len(value)))
+            for index, item in enumerate(value):
+                visit(item, (*path, index), True)
+        elif isinstance(value, str):
+            encode(path, _text_grams(_projection_text(value), max_size), 1.)
+        else:
+            add(path, value, 1.)
+
+    visit(row, ())
+    add((), None, 1.)
+    norm = math.sqrt(sum(v*v for v in vector)) or 1.
+    return [v / norm for v in vector]
+
+
+_PathPart = Union[str, Annotated[int, Field(ge=0)]]
+_CopyPath = Annotated[list[_PathPart], Field(min_length=1)]
+
+
+class _ProjectionClass(_Strict):
+    value: JsonValue
+    copies: list[Annotated[list[_CopyPath], Field(min_length=2, max_length=2)]]
+    eligible: bool
+
+    @model_validator(mode="after")
+    def validate_destinations(self):
+        if self.eligible and not isinstance(self.value, dict):
+            raise ValueError("output classes must decode to objects")
+        for target, _ in self.copies:
+            node = self.value
+            try:
+                for part in target:
+                    if not isinstance(node, (list, dict)):
+                        raise ValueError("copy destination must be a JSON path")
+                    node = node[part]
+            except (TypeError, IndexError, KeyError):
+                raise ValueError("invalid copy destination") from None
+            if node is not None:
+                raise ValueError("expected a copy placeholder")
+        return self
+
+
+class _ProjectionSpec(_Strict):
+    classes: Annotated[list[_ProjectionClass], Field(min_length=1)]
+    feature_version: Annotated[int, Field(ge=1, le=3)] = 1
+    activation: Literal["tanh", "gelu"] = "tanh"
+
+
+def load_projection_base(path):
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+
+    weights = load_file(str(path), device="cpu")
+    with safe_open(str(path), framework="pt", device="cpu") as stream:
+        spec = _json_value((stream.metadata() or {}).get("projection_v1", "null"))
+    spec = _ProjectionSpec.model_validate(spec).model_dump()
+    if not any(item["eligible"] for item in spec["classes"]):
+        raise ValueError("invalid projection decoder metadata")
+    if set(weights) != {"q_proj.weight", "v_proj.weight", "head.weight"}:
+        raise ValueError("invalid base tensor inventory")
+    head = weights["head.weight"]
+    if head.ndim != 2 or head.shape[0] != len(spec["classes"]):
+        raise ValueError("base classifier shape differs from decoder")
+    dim = head.shape[1]
+    if dim < 2 or any(weights[k + ".weight"].shape != (dim, dim) for k in ("q_proj", "v_proj")):
+        raise ValueError("invalid base projection dimensions")
+    if any(w.dtype != torch.float32 or not w.isfinite().all() for w in weights.values()):
+        raise ValueError("expected finite float32 base weights")
+    return weights, spec
+
+
+def projection_logits(x, base, adapter, scale, *, activation="tanh"):
+    from torch.nn.functional import gelu, linear, normalize
+    x = normalize(x, dim=-1)
+    for layer in ("q_proj", "v_proj"):
+        hidden = linear(x, base[layer + ".weight"])
+        if adapter:
+            prefix = "base_model.model." + layer
+            hidden = hidden + scale * linear(linear(x, adapter[prefix + ".lora_A.weight"]),
+                                              adapter[prefix + ".lora_B.weight"])
+        x = hidden
+        if layer == "q_proj":
+            x = gelu(x) if activation == "gelu" else x.tanh()
+    return linear(x, base["head.weight"])
+
+
+def decode_projection(spec, logits, row):
+    # A class describes an output shape with optional copies from this input.
+    for index in logits.argsort(descending=True).tolist():
+        item = spec["classes"][index]
+        if not item["eligible"]:
+            continue
+        result = json.loads(canonical(item["value"]))
+        try:
+            for output_path, input_path in item["copies"]:
+                src = row
+                for part in input_path:
+                    src = src[part]
+                dst = result
+                for part in output_path[:-1]:
+                    dst = dst[part]
+                dst[output_path[-1]] = src
+        except (KeyError, IndexError, TypeError):
+            continue
+        return result
+    raise ModelOutputError("no applicable output class")
+
+
+def load_adapter_weights(path, config, dimension=None):
+    from safetensors.torch import load_file
+    if not isinstance(config, dict) or config.get("peft_type") != "LORA":
+        raise ValueError("expected a LoRA configuration")
+    rank, alpha = config.get("r"), config.get("lora_alpha")
+    if type(rank) is not int or rank < 1 or type(alpha) not in (int, float) or not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("invalid LoRA rank or alpha")
+    modules = config.get("target_modules")
+    if not isinstance(modules, list) or not modules or any(not isinstance(m, str) or not m for m in modules):
+        raise ValueError("invalid LoRA target modules")
+    weights = load_file(str(path), device="cpu")
+    pairs = {}
+    for key, tensor in weights.items():
+        match = re.fullmatch(r"(.+)\.lora_([AB])\.weight", key)
+        if not match or match[1].split(".")[-1] not in modules or tensor.ndim != 2:
+            raise ValueError("unexpected LoRA tensor")
+        side = match[2]
+        if tensor.shape[0 if side == "A" else 1] != rank or not tensor.is_floating_point() or not tensor.isfinite().all():
+            raise ValueError("invalid LoRA tensor or rank")
+        pairs.setdefault(match[1], set()).add(side)
+    if ({key.split(".")[-1] for key in pairs} != set(modules) or any(sides != {"A", "B"} for sides in pairs.values())):
+        raise ValueError("incomplete LoRA tensor pairs")
+    if dimension is not None:
+        expected = {"base_model.model." + layer + ".lora_" + side + ".weight":
+                    (rank, dimension) if side == "A" else (dimension, rank)
+                    for layer in ("q_proj", "v_proj") for side in ("A", "B")}
+        if set(weights) != set(expected) or any(weights[k].shape != shape or weights[k].element_size() != 4
+                                                for k, shape in expected.items()):
+            raise ValueError("adapter and base dimensions differ")
+    return weights
+
+
 class LiliesModelHost:
     def __init__(self, registry: ModelRegistry, mock_responses: Optional[Union[dict, Callable]] = None):
         self.registry = registry
@@ -303,7 +642,24 @@ class LiliesModelHost:
             binding = self.registry.resolve(binding)
         model = binding.model
         secret = None
-        if model.provider_kind == "mock":
+        if model.provider_kind == "local_safetensors":
+            import torch
+            base, spec = load_projection_base(self.registry.blob_store.resolve(model.base_blob_sha256))
+            dimension = base["head.weight"].shape[1]
+            weights, scale = None, 0
+            if binding.adapter:
+                config = (binding.adapter.adapter_metadata or {}).get("adapter_config", {})
+                if config.get("base_blob_sha256") != model.base_blob_sha256:
+                    raise ValueError("adapter was trained against a different base")
+                weights = load_adapter_weights(binding.blob_path, config, dimension)
+                scale = config["lora_alpha"] / config["r"]
+            payload = _json_value(user)
+            row = payload["row"] if "row" in payload else payload["inputs"]
+            with torch.inference_mode():
+                features = torch.tensor([projection_features(row, dimension, spec["feature_version"])])
+                logits = projection_logits(features, base, weights, scale, activation=spec["activation"])
+                content = decode_projection(spec, logits[0], row)
+        elif model.provider_kind == "mock":
             responses = self.mock_responses
             if responses is None and isinstance(model, MockModelRegistration):
                 responses = model.mock_responses
@@ -356,7 +712,7 @@ class LiliesModelHost:
             raise ModelOutputError("model output must be a JSON object") from None
         reject_secret(parsed, secret)
         try:
-            jsonschema.validate(instance=parsed, schema=output_schema, resolver=_OfflineResolver.from_schema(output_schema))
+            output_validator(output_schema).validate(parsed)
         except jsonschema.ValidationError:
             raise ModelOutputError("model output does not match the output schema") from None
         except (jsonschema.SchemaError, jsonschema.exceptions.RefResolutionError):

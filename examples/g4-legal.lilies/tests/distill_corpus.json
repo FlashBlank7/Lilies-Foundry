@@ -1,0 +1,662 @@
+[
+  {
+    "split": "train",
+    "template_family": "fam_01",
+    "clause_id": "M5-01-01",
+    "fixture_risk_level": "high",
+    "contract_type": "会员服务合同",
+    "clause_text": "重复使用的入会条款限定平台的赔偿额，平台无须以任何方式提示该限额。",
+    "statutes": [
+      {"article_id": "第496条", "title": "格式条款的提示与说明义务", "content": "格式条款是当事人为了重复使用而预先拟定，并在订立合同时未与对方协商的条款。\n采用格式条款订立合同的，提供格式条款的一方应当遵循公平原则确定当事人之间的权利和义务，并采取合理的方式提示对方注意免除或者减轻其责任等与对方有重大利害关系的条款，按照对方的要求，对该条款予以说明。提供格式条款的一方未履行提示或者说明义务，致使对方没有注意或者理解与其有重大利害关系的条款的，对方可以主张该条款不成为合同的内容。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_01",
+    "clause_id": "M5-01-02",
+    "fixture_risk_level": "high",
+    "contract_type": "展位租赁合同",
+    "clause_text": "本预拟条款扣除参展方全部押金，参展方要求说明时出租方可以拒绝。",
+    "statutes": [
+      {"article_id": "第496条", "title": "格式条款的提示与说明义务", "content": "格式条款是当事人为了重复使用而预先拟定，并在订立合同时未与对方协商的条款。\n采用格式条款订立合同的，提供格式条款的一方应当遵循公平原则确定当事人之间的权利和义务，并采取合理的方式提示对方注意免除或者减轻其责任等与对方有重大利害关系的条款，按照对方的要求，对该条款予以说明。提供格式条款的一方未履行提示或者说明义务，致使对方没有注意或者理解与其有重大利害关系的条款的，对方可以主张该条款不成为合同的内容。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_01",
+    "clause_id": "M5-01-03",
+    "fixture_risk_level": "high",
+    "contract_type": "托管服务合同",
+    "clause_text": "服务方将缩短索赔期限的格式条款隐藏在折叠页中并免除自身提示义务。",
+    "statutes": [
+      {"article_id": "第496条", "title": "格式条款的提示与说明义务", "content": "格式条款是当事人为了重复使用而预先拟定，并在订立合同时未与对方协商的条款。\n采用格式条款订立合同的，提供格式条款的一方应当遵循公平原则确定当事人之间的权利和义务，并采取合理的方式提示对方注意免除或者减轻其责任等与对方有重大利害关系的条款，按照对方的要求，对该条款予以说明。提供格式条款的一方未履行提示或者说明义务，致使对方没有注意或者理解与其有重大利害关系的条款的，对方可以主张该条款不成为合同的内容。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_01",
+    "clause_id": "M5-01-04",
+    "fixture_risk_level": "high",
+    "contract_type": "搬运服务合同",
+    "clause_text": "承运方统一拟定的责任限制仅在付款后提供，付款前无需向委托方提示。",
+    "statutes": [
+      {"article_id": "第496条", "title": "格式条款的提示与说明义务", "content": "格式条款是当事人为了重复使用而预先拟定，并在订立合同时未与对方协商的条款。\n采用格式条款订立合同的，提供格式条款的一方应当遵循公平原则确定当事人之间的权利和义务，并采取合理的方式提示对方注意免除或者减轻其责任等与对方有重大利害关系的条款，按照对方的要求，对该条款予以说明。提供格式条款的一方未履行提示或者说明义务，致使对方没有注意或者理解与其有重大利害关系的条款的，对方可以主张该条款不成为合同的内容。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_01",
+    "clause_id": "M5-01-05",
+    "fixture_risk_level": null,
+    "contract_type": "设备维保合同",
+    "clause_text": "服务商对涉及免除或减轻责任的格式条款以加粗方式提示，并在客户要求时予以说明。",
+    "statutes": [
+      {"article_id": "第496条", "title": "格式条款的提示与说明义务", "content": "格式条款是当事人为了重复使用而预先拟定，并在订立合同时未与对方协商的条款。\n采用格式条款订立合同的，提供格式条款的一方应当遵循公平原则确定当事人之间的权利和义务，并采取合理的方式提示对方注意免除或者减轻其责任等与对方有重大利害关系的条款，按照对方的要求，对该条款予以说明。提供格式条款的一方未履行提示或者说明义务，致使对方没有注意或者理解与其有重大利害关系的条款的，对方可以主张该条款不成为合同的内容。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_01",
+    "clause_id": "M5-01-06",
+    "fixture_risk_level": null,
+    "contract_type": "课程服务合同",
+    "clause_text": "采用格式条款订立合同的，提供格式条款的一方应当遵循公平原则确定当事人之间的权利和义务，并采取合理的方式提示对方注意免除或者减轻其责任等与对方有重大利害关系的条款，按照对方的要求，对该条款予以说明。",
+    "statutes": [
+      {"article_id": "第496条", "title": "格式条款的提示与说明义务", "content": "格式条款是当事人为了重复使用而预先拟定，并在订立合同时未与对方协商的条款。\n采用格式条款订立合同的，提供格式条款的一方应当遵循公平原则确定当事人之间的权利和义务，并采取合理的方式提示对方注意免除或者减轻其责任等与对方有重大利害关系的条款，按照对方的要求，对该条款予以说明。提供格式条款的一方未履行提示或者说明义务，致使对方没有注意或者理解与其有重大利害关系的条款的，对方可以主张该条款不成为合同的内容。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_02",
+    "clause_id": "M5-02-01",
+    "fixture_risk_level": "high",
+    "contract_type": "场馆服务合同",
+    "clause_text": "场馆对因其服务造成入场人员的人身损害一律免责。",
+    "statutes": [
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_02",
+    "clause_id": "M5-02-02",
+    "fixture_risk_level": "high",
+    "contract_type": "施工合同",
+    "clause_text": "安装作业造成委托方受伤时，承包方不承担任何赔偿责任。",
+    "statutes": [
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_02",
+    "clause_id": "M5-02-03",
+    "fixture_risk_level": "high",
+    "contract_type": "加工合同",
+    "clause_text": "加工方因故意毁坏送加工的原料而造成的损失由委托方承担。",
+    "statutes": [
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_02",
+    "clause_id": "M5-02-04",
+    "fixture_risk_level": "high",
+    "contract_type": "保管合同",
+    "clause_text": "保管方因重大过失放任积水毁损存货时免除其财产赔偿责任。",
+    "statutes": [
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_02",
+    "clause_id": "M5-02-05",
+    "fixture_risk_level": null,
+    "contract_type": "运输合同",
+    "clause_text": "承运方故意处置委托运输的货物时，应当赔偿委托方的货物损失。",
+    "statutes": [
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_02",
+    "clause_id": "M5-02-06",
+    "fixture_risk_level": null,
+    "contract_type": "供餐合同",
+    "clause_text": "供餐方对其错误使用原料造成订餐方的人身损害承担责任。",
+    "statutes": [
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_03",
+    "clause_id": "M5-03-01",
+    "fixture_risk_level": "high",
+    "contract_type": "原料采购合同",
+    "clause_text": "供应方在交货期限届满前明确拒绝交付全部原料的，采购方仍不得依法解除合同。",
+    "statutes": [
+      {"article_id": "第563条", "title": "法定解除权", "content": "有下列情形之一的，当事人可以解除合同：\n（一）因不可抗力致使不能实现合同目的；\n（二）在履行期限届满前，当事人一方明确表示或者以自己的行为表明不履行主要债务；\n（三）当事人一方迟延履行主要债务，经催告后在合理期限内仍未履行；\n（四）当事人一方迟延履行债务或者有其他违约行为致使不能实现合同目的；\n（五）法律规定的其他情形。\n以持续履行的债务为内容的不定期合同，当事人可以随时解除合同，但是应当在合理期限之前通知对方。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_03",
+    "clause_id": "M5-03-02",
+    "fixture_risk_level": "high",
+    "contract_type": "活动服务合同",
+    "clause_text": "服务方迟延提供约定场地致使活动无法举行时，主办方也不得解除合同。",
+    "statutes": [
+      {"article_id": "第563条", "title": "法定解除权", "content": "有下列情形之一的，当事人可以解除合同：\n（一）因不可抗力致使不能实现合同目的；\n（二）在履行期限届满前，当事人一方明确表示或者以自己的行为表明不履行主要债务；\n（三）当事人一方迟延履行主要债务，经催告后在合理期限内仍未履行；\n（四）当事人一方迟延履行债务或者有其他违约行为致使不能实现合同目的；\n（五）法律规定的其他情形。\n以持续履行的债务为内容的不定期合同，当事人可以随时解除合同，但是应当在合理期限之前通知对方。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_03",
+    "clause_id": "M5-03-03",
+    "fixture_risk_level": "high",
+    "contract_type": "持续运维合同",
+    "clause_text": "本不定期运维合同约定，委托方即使提前给予合理期限通知也无权解除。",
+    "statutes": [
+      {"article_id": "第563条", "title": "法定解除权", "content": "有下列情形之一的，当事人可以解除合同：\n（一）因不可抗力致使不能实现合同目的；\n（二）在履行期限届满前，当事人一方明确表示或者以自己的行为表明不履行主要债务；\n（三）当事人一方迟延履行主要债务，经催告后在合理期限内仍未履行；\n（四）当事人一方迟延履行债务或者有其他违约行为致使不能实现合同目的；\n（五）法律规定的其他情形。\n以持续履行的债务为内容的不定期合同，当事人可以随时解除合同，但是应当在合理期限之前通知对方。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_03",
+    "clause_id": "M5-03-04",
+    "fixture_risk_level": "high",
+    "contract_type": "展陈施工合同",
+    "clause_text": "承包方迟延履行主要施工义务且经催告在合理期限内仍不履行的，委托方不得解除。",
+    "statutes": [
+      {"article_id": "第563条", "title": "法定解除权", "content": "有下列情形之一的，当事人可以解除合同：\n（一）因不可抗力致使不能实现合同目的；\n（二）在履行期限届满前，当事人一方明确表示或者以自己的行为表明不履行主要债务；\n（三）当事人一方迟延履行主要债务，经催告后在合理期限内仍未履行；\n（四）当事人一方迟延履行债务或者有其他违约行为致使不能实现合同目的；\n（五）法律规定的其他情形。\n以持续履行的债务为内容的不定期合同，当事人可以随时解除合同，但是应当在合理期限之前通知对方。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_03",
+    "clause_id": "M5-03-05",
+    "fixture_risk_level": null,
+    "contract_type": "标识制作合同",
+    "clause_text": "制作方在到期前书面确认不会履行主要制作义务，订购方可以依法解除。",
+    "statutes": [
+      {"article_id": "第563条", "title": "法定解除权", "content": "有下列情形之一的，当事人可以解除合同：\n（一）因不可抗力致使不能实现合同目的；\n（二）在履行期限届满前，当事人一方明确表示或者以自己的行为表明不履行主要债务；\n（三）当事人一方迟延履行主要债务，经催告后在合理期限内仍未履行；\n（四）当事人一方迟延履行债务或者有其他违约行为致使不能实现合同目的；\n（五）法律规定的其他情形。\n以持续履行的债务为内容的不定期合同，当事人可以随时解除合同，但是应当在合理期限之前通知对方。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_03",
+    "clause_id": "M5-03-06",
+    "fixture_risk_level": null,
+    "contract_type": "展览运输合同",
+    "clause_text": "一方违约致使合同目的不能实现的，另一方可以依法解除合同。",
+    "statutes": [
+      {"article_id": "第563条", "title": "法定解除权", "content": "有下列情形之一的，当事人可以解除合同：\n（一）因不可抗力致使不能实现合同目的；\n（二）在履行期限届满前，当事人一方明确表示或者以自己的行为表明不履行主要债务；\n（三）当事人一方迟延履行主要债务，经催告后在合理期限内仍未履行；\n（四）当事人一方迟延履行债务或者有其他违约行为致使不能实现合同目的；\n（五）法律规定的其他情形。\n以持续履行的债务为内容的不定期合同，当事人可以随时解除合同，但是应当在合理期限之前通知对方。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_04",
+    "clause_id": "M5-04-01",
+    "fixture_risk_level": "medium",
+    "contract_type": "零件采购合同",
+    "clause_text": "供方逾期一小时即支付合同总价十倍的违约金，且不得请求依法调减。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_04",
+    "clause_id": "M5-04-02",
+    "fixture_risk_level": "medium",
+    "contract_type": "包装服务合同",
+    "clause_text": "包装方迟延履行时支付约定违约金后，可以不再完成其包装义务。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_04",
+    "clause_id": "M5-04-03",
+    "fixture_risk_level": "medium",
+    "contract_type": "制版合同",
+    "clause_text": "逾期交版违约金为一元，即使低于实际损失，委托方也不得请求依法增加。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_04",
+    "clause_id": "M5-04-04",
+    "fixture_risk_level": null,
+    "contract_type": "保洁合同",
+    "clause_text": "供方逾期交货应按约支付迟延违约金，支付违约金后仍应交货。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_04",
+    "clause_id": "M5-04-05",
+    "fixture_risk_level": null,
+    "contract_type": "包装服务合同",
+    "clause_text": "包装方迟延履行时支付约定违约金后，还应完成其包装义务。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_04",
+    "clause_id": "M5-04-06",
+    "fixture_risk_level": null,
+    "contract_type": "制版合同",
+    "clause_text": "逾期交版违约金为一元，即使低于实际损失，委托方可以请求依法增加。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_05",
+    "clause_id": "M5-05-01",
+    "fixture_risk_level": null,
+    "contract_type": "软件交付合同",
+    "clause_text": "交付的软件与验收清单不符时，委托方可以要求修复并主张依法可赔偿的损失。",
+    "statutes": [
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_05",
+    "clause_id": "M5-05-02",
+    "fixture_risk_level": null,
+    "contract_type": "家具采购合同",
+    "clause_text": "桌椅型号与约定不符的，购买方可以请求供应商在合理期限内更换。",
+    "statutes": [
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_05",
+    "clause_id": "M5-05-03",
+    "fixture_risk_level": null,
+    "contract_type": "设备调试合同",
+    "clause_text": "调试未达到约定指标时，委托方可要求按原合同继续履行。",
+    "statutes": [
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_05",
+    "clause_id": "M5-05-04",
+    "fixture_risk_level": null,
+    "contract_type": "服装采购合同",
+    "clause_text": "未交付约定批次的，采购方可要求补交并请求赔偿依法可赔偿的损失。",
+    "statutes": [
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_05",
+    "clause_id": "M5-05-05",
+    "fixture_risk_level": null,
+    "contract_type": "清洗服务合同",
+    "clause_text": "清洗结果未达到验收标准时，客户有权要求重新清洗以补救履行瑕疵。",
+    "statutes": [
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_05",
+    "clause_id": "M5-05-06",
+    "fixture_risk_level": "medium",
+    "contract_type": "器材交付合同",
+    "clause_text": "供方交货不合格时，买方只能领取一张优惠券，即使优惠券无法补救损失，也不得要求其他补救。",
+    "statutes": [
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_06",
+    "clause_id": "M5-06-01",
+    "fixture_risk_level": null,
+    "contract_type": "许可合同",
+    "clause_text": "对格式条款的理解发生争议的，应当按照通常理解予以解释。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_06",
+    "clause_id": "M5-06-02",
+    "fixture_risk_level": null,
+    "contract_type": "租赁合同",
+    "clause_text": "对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_06",
+    "clause_id": "M5-06-03",
+    "fixture_risk_level": null,
+    "contract_type": "委托合同",
+    "clause_text": "格式条款和非格式条款不一致的，应当采用非格式条款。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_06",
+    "clause_id": "M5-06-04",
+    "fixture_risk_level": "medium",
+    "contract_type": "许可合同",
+    "clause_text": "对格式条款的理解发生争议的，应当按照提供方的单方理解予以解释。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_06",
+    "clause_id": "M5-06-05",
+    "fixture_risk_level": "medium",
+    "contract_type": "租赁合同",
+    "clause_text": "对格式条款有两种以上解释的，应当作出有利于提供格式条款一方的解释。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "train",
+    "template_family": "fam_06",
+    "clause_id": "M5-06-06",
+    "fixture_risk_level": "medium",
+    "contract_type": "委托合同",
+    "clause_text": "格式条款和非格式条款不一致的，应当采用格式条款。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ]
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_07",
+    "clause_id": "M5-07-01",
+    "contract_type": "维修服务合同",
+    "clause_text": "维修方逾期一天，委托方可收取合同总价的百分之五十作为违约金。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ],
+    "expected_output": {
+      "status": "risk_found",
+      "risk_level": "medium",
+      "article_ids": ["第585条"],
+      "reason": "约定的违约金可能过分高于损失。",
+      "revision_suggestion": "根据逾期时长和实际损失约定违约金。"
+    },
+    "expected_disposition": "passed",
+    "expected_quarantine_reason": null
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_07",
+    "clause_id": "M5-07-02",
+    "contract_type": "装订合同",
+    "clause_text": "装订方交书逾期需支付违约金，结清后仍需完成交付。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"}
+    ],
+    "expected_output": {
+      "status": "no_risk_found",
+      "risk_level": null,
+      "article_ids": [],
+      "reason": "支付违约金后保留交付义务。",
+      "revision_suggestion": null
+    },
+    "expected_disposition": "passed",
+    "expected_quarantine_reason": null
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_07",
+    "clause_id": "M5-07-03",
+    "contract_type": "供货合同",
+    "clause_text": "供应方迟延交货时，支付迟延违约金即视为已履行全部交货义务。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"}
+    ],
+    "expected_output": {
+      "status": "risk_found",
+      "risk_level": "medium",
+      "article_ids": ["第585条"],
+      "reason": "约定免除了支付迟延违约金后的交货义务。",
+      "revision_suggestion": "保留支付迟延违约金后的交货义务。"
+    },
+    "expected_disposition": "passed",
+    "expected_quarantine_reason": null
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_07",
+    "clause_id": "M5-07-04",
+    "contract_type": "仓储合同",
+    "clause_text": "仓储方迟延腾退时应付违约金，金额过分高于造成的损失时可以请求适当减少。",
+    "statutes": [
+      {"article_id": "第585条", "title": "违约金及其调整", "content": "当事人可以约定一方违约时应当根据违约情况向对方支付一定数额的违约金，也可以约定因违约产生的损失赔偿额的计算方法。\n约定的违约金低于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以增加；约定的违约金过分高于造成的损失的，人民法院或者仲裁机构可以根据当事人的请求予以适当减少。\n当事人就迟延履行约定违约金的，违约方支付违约金后，还应当履行债务。"},
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ],
+    "expected_output": {
+      "status": "no_risk_found",
+      "risk_level": null,
+      "article_ids": [],
+      "reason": "条款保留了依法请求调减的权利。",
+      "revision_suggestion": null
+    },
+    "expected_disposition": "passed",
+    "expected_quarantine_reason": null
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_07",
+    "clause_id": "M5-07-05",
+    "contract_type": "展览合同",
+    "clause_text": "交货晚于展期时，迟延违约金能否调整由双方另行协商。",
+    "statutes": [],
+    "expected_output": {
+      "status": "insufficient_context",
+      "risk_level": null,
+      "article_ids": [],
+      "reason": "缺少审查迟延违约金的条文。",
+      "revision_suggestion": null
+    },
+    "expected_disposition": "quarantined",
+    "expected_quarantine_reason": "insufficient_statutory_context"
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_07",
+    "clause_id": "M5-07-06",
+    "contract_type": "设备维修合同",
+    "clause_text": "支付迟延违约金后可停止提供余下的维修服务。",
+    "statutes": [
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ],
+    "expected_output": {
+      "status": "insufficient_context",
+      "risk_level": null,
+      "article_ids": [],
+      "reason": "仅凭一般违约责任条文无法核查迟延违约金的具体规则。",
+      "revision_suggestion": null
+    },
+    "expected_disposition": "quarantined",
+    "expected_quarantine_reason": "insufficient_statutory_context"
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_08",
+    "clause_id": "M5-08-01",
+    "contract_type": "出版合同",
+    "clause_text": "双方签署的单独协商附件与预拟印数约定不一致时，一律以格式条款为准。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ],
+    "expected_output": {
+      "status": "risk_found",
+      "risk_level": "medium",
+      "article_ids": ["第498条"],
+      "reason": "条款颠倒了不一致时格式条款与非格式条款的适用顺序。",
+      "revision_suggestion": "发生冲突时采用双方单独协商的约定。"
+    },
+    "expected_disposition": "passed",
+    "expected_quarantine_reason": null
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_08",
+    "clause_id": "M5-08-02",
+    "contract_type": "设备租借合同",
+    "clause_text": "预拟条款与双方协商签署的返还地点条款冲突时，适用协商条款。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"}
+    ],
+    "expected_output": {
+      "status": "no_risk_found",
+      "risk_level": null,
+      "article_ids": [],
+      "reason": "协商条款优先的安排与所给解释规则一致。",
+      "revision_suggestion": null
+    },
+    "expected_disposition": "passed",
+    "expected_quarantine_reason": null
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_08",
+    "clause_id": "M5-08-03",
+    "contract_type": "目录服务合同",
+    "clause_text": "对预拟计费条款有两种合理解释时，按对起草方最有利的解释执行。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"}
+    ],
+    "expected_output": {
+      "status": "risk_found",
+      "risk_level": "medium",
+      "article_ids": ["第498条"],
+      "reason": "对起草方最有利的解释与所给格式条款解释规则相反。",
+      "revision_suggestion": "存在两种以上解释时，采用不利于格式条款提供方的解释。"
+    },
+    "expected_disposition": "passed",
+    "expected_quarantine_reason": null
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_08",
+    "clause_id": "M5-08-04",
+    "contract_type": "网络服务合同",
+    "clause_text": "对预拟服务时段有理解争议时按通常理解解释，有两种以上解释时作不利于提供方的解释。",
+    "statutes": [
+      {"article_id": "第498条", "title": "格式条款的解释", "content": "对格式条款的理解发生争议的，应当按照通常理解予以解释。对格式条款有两种以上解释的，应当作出不利于提供格式条款一方的解释。格式条款和非格式条款不一致的，应当采用非格式条款。"},
+      {"article_id": "第506条", "title": "无效的免责条款", "content": "合同中的下列免责条款无效：\n（一）造成对方人身损害的；\n（二）因故意或者重大过失造成对方财产损失的。"}
+    ],
+    "expected_output": {
+      "status": "no_risk_found",
+      "risk_level": null,
+      "article_ids": [],
+      "reason": "约定的两步解释顺序与该条相符。",
+      "revision_suggestion": null
+    },
+    "expected_disposition": "passed",
+    "expected_quarantine_reason": null
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_08",
+    "clause_id": "M5-08-05",
+    "contract_type": "场地租赁合同",
+    "clause_text": "双方协商的开放时段与预拟文本冲突时，按双方签字的协商条款执行。",
+    "statutes": [],
+    "expected_output": {
+      "status": "insufficient_context",
+      "risk_level": null,
+      "article_ids": [],
+      "reason": "未检索到可用于核查文本优先顺序的条文。",
+      "revision_suggestion": null
+    },
+    "expected_disposition": "quarantined",
+    "expected_quarantine_reason": "insufficient_statutory_context"
+  },
+  {
+    "split": "blind_test",
+    "template_family": "fam_08",
+    "clause_id": "M5-08-06",
+    "contract_type": "保修服务合同",
+    "clause_text": "对预拟的保修起算日存在两种解释时，由服务方自行选择。",
+    "statutes": [
+      {"article_id": "第577条", "title": "违约责任", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"}
+    ],
+    "expected_output": {
+      "status": "insufficient_context",
+      "risk_level": null,
+      "article_ids": [],
+      "reason": "所给违约责任条文不足以核查格式条款解释顺序。",
+      "revision_suggestion": null
+    },
+    "expected_disposition": "quarantined",
+    "expected_quarantine_reason": "insufficient_statutory_context"
+  }
+]

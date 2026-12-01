@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import Mock
 
 import pytest
 
@@ -141,9 +142,9 @@ def test_recovery_uses_remote_evidence(workflow, remote, monkeypatch, caplog, ou
     interrupted(runner, request)
     assert [c[2] for c in calls[:2]] == [{"f": ["7"], "page": [str(i)], "page_size": ["2"]} for i in (1, 2)]
     monkeypatch.setenv("TEST_TOKEN", "credential-after-rotation")
-    # A fresh runner opens the saved database. A rerun of this completed step would fail.
-    (request.package_dir / "steps/compute.py").write_text("raise AssertionError()", encoding="utf-8")
     runner = WorkflowRunner.from_data_dir(runner.db.db_path.parent, runner.sandbox.config)
+    execute = Mock(wraps=runner.sandbox.execute)
+    monkeypatch.setattr(runner.sandbox, "execute", execute)
     if outcome in ("other", "error"):
         with pytest.raises(AmbiguousHttpOutcomeError):
             runner.resume("r")
@@ -152,6 +153,7 @@ def test_recovery_uses_remote_evidence(workflow, remote, monkeypatch, caplog, ou
         assert runner.db.get_run("r")["resume_claim_token"] is None
         state["outcome"] = "completed"
     result = runner.resume("r")
+    execute.assert_not_called()
     expected = ["item:1", "item:2"] + (["item:2"] if outcome == "missing" else []) + ["item:3"]
     assert [c[2] for c in calls if c[0] == "POST"] == expected
     assert all(s == "sending" for s in before_send)
@@ -409,7 +411,7 @@ def test_existing_m2_running_claim_can_be_recovered_after_schema_upgrade(tmp_pat
     assert run["worker_pid"] == os.getpid() and run["resume_claim_token"] == "new-claim"
 
 
-@pytest.mark.parametrize("change", ["scope", "origin", "manifest", "fingerprint"])
+@pytest.mark.parametrize("change", ["scope", "origin", "manifest", "script", "fingerprint"])
 def test_resume_rejects_integrity_changes(workflow, remote, change):
     runner, request, doc = workflow
     interrupted(runner, request)
@@ -420,6 +422,8 @@ def test_resume_rejects_integrity_changes(workflow, remote, change):
         runner.environment.bind_connector(binding.model_copy(update={"base_url": "http://localhost"}))
     elif change == "manifest":
         change_manifest(request, dict(doc, version="2"))
+    elif change == "script":
+        (request.package_dir / "steps/compute.py").write_text("raise AssertionError()", encoding="utf-8")
     else:
         with runner.db.connect() as conn:
             conn.execute("UPDATE http_operations SET request_fingerprint=? WHERE status='unknown'", ("a"*64,))
