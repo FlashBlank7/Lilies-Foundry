@@ -133,16 +133,15 @@ def test_asgi_end_to_end_and_validation(workspace):
     assert asgi(app, "GET", prefix + "/blobs/" + digest)[0] == 409
 
 
-@pytest.mark.parametrize("kind", ["llm_step", "http_step"])
-def test_asgi_disabled_node_returns_501(workspace, kind):
+def test_asgi_disabled_node_returns_501(workspace):
     package, doc, data_dir, _ = workspace
-    doc["nodes"] = [doc["nodes"][-1], disabled_node(kind)]
+    doc["nodes"] = [doc["nodes"][-1], disabled_node()]
     save_manifest(package, doc)
     app = create_app(data_dir)
     status, error = asgi(app, "POST", "/api/v1/runs",
                          dict(package_dir=str(package), inputs={"table": [{"v": 1, "n": "ok"}]}))
     detail = error["detail"]
-    assert status == 501 and kind in detail["error"]
+    assert status == 501 and "llm_step" in detail["error"]
     record, = Database(data_dir / "lilies.db").list_runs()
     assert record["status"] == "failed" and record["error_message"] == detail["error"]
     assert asgi(app, "GET", "/api/v1/runs") == (200, {"runs": [record]})

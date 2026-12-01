@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
-from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event, Thread
 from typing import Any, Iterable, Iterator, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, validate_call
@@ -14,18 +17,64 @@ from .manifest import NodeType
 from .sandbox import SandboxMode
 
 
-_SCHEMA = """
+_RUNS = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY NOT NULL,
     package_id TEXT NOT NULL,
     package_version TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('pending', 'running', 'completed', 'failed')),
+    status TEXT NOT NULL CHECK(status IN ('pending', 'running', 'completed', 'failed', 'interrupted')),
     executor_mode TEXT NOT NULL CHECK(executor_mode IN ('docker', 'subprocess_dev')),
     started_at TEXT NOT NULL,
     finished_at TEXT,
     summary_json TEXT,
-    error_message TEXT
+    error_message TEXT,
+    manifest_sha256 TEXT,
+    package_dir TEXT,
+    request_snapshot_json TEXT,
+    resume_claim_token TEXT,
+    resume_claimed_at TEXT,
+    worker_pid INTEGER,
+    lease_expires_at TEXT
+)
+"""
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS connector_bindings (
+    slot_name TEXT PRIMARY KEY NOT NULL,
+    base_url TEXT NOT NULL,
+    allowed_methods_json TEXT NOT NULL,
+    allowed_path_prefixes_json TEXT NOT NULL,
+    auth_header_name TEXT NOT NULL,
+    auth_scheme TEXT NOT NULL,
+    secret_ref TEXT,
+    idempotency_header_name TEXT NOT NULL,
+    transport_mode TEXT NOT NULL CHECK(transport_mode IN ('http','mock')),
+    mock_state_path TEXT,
+    timeout_seconds REAL NOT NULL CHECK(timeout_seconds > 0)
 );
+CREATE TABLE IF NOT EXISTS node_checkpoints (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    node_type TEXT NOT NULL CHECK(node_type IN ('input_form','python_step','llm_step','http_step','gate_step')),
+    output_json TEXT NOT NULL,
+    context_json TEXT NOT NULL,
+    metrics_json TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, node_id)
+);
+CREATE TABLE IF NOT EXISTS http_operations (
+    operation_id TEXT PRIMARY KEY NOT NULL CHECK(length(operation_id)=64),
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    operation_key TEXT NOT NULL,
+    wire_idempotency_key TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL CHECK(length(request_fingerprint)=64),
+    status TEXT NOT NULL CHECK(status IN ('sending','unknown','completed')),
+    receipt_json TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(run_id,node_id,wire_idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS http_operations_run ON http_operations(run_id,node_id);
 CREATE TABLE IF NOT EXISTS step_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
@@ -70,6 +119,42 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_LEASE_SECONDS = 60
+
+
+def _lease_expiry() -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=_LEASE_SECONDS)).isoformat()
+
+
+def _worker_alive(pid: Optional[int]) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        # os.kill(pid, 0) can terminate a Windows process. Only request wait access.
+        import _winapi
+        try:
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+        except OSError as exc:
+            return exc.winerror != 87  # Invalid PID. Access denied is inconclusive.
+        try:
+            return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+        finally:
+            _winapi.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    with suppress(OSError):
+        state = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()[:1]
+        if state == [b"Z"]:
+            return False
+    return True
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -84,7 +169,7 @@ def _decode(row: sqlite3.Row) -> dict[str, Any]:
 
 
 _strict = validate_call(config=ConfigDict(strict=True))
-RunStatus = Literal["pending", "running", "completed", "failed"]
+RunStatus = Literal["pending", "running", "completed", "failed", "interrupted"]
 EventStatus = Literal["queued", "running", "completed", "failed"]
 
 
@@ -99,6 +184,7 @@ class _QuarantineRow(BaseModel):
 class Database:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path).resolve()
+        self._worker = ContextVar("active_run_claim", default=None)
 
     @contextmanager
     def connect(self, read_only: bool = False) -> Iterator[sqlite3.Connection]:
@@ -114,29 +200,61 @@ class Database:
 
     def init_schema(self) -> None:
         with self.connect() as conn:
-            conn.executescript("BEGIN;\n" + _SCHEMA)
+            # Rebuild the M1 status CHECK under a single writer lock, preserving child rows.
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("BEGIN IMMEDIATE")
+            columns = [row["name"] for row in conn.execute("PRAGMA table_info(runs)")]
+            if columns and "manifest_sha256" not in columns:
+                objects = list(conn.execute("SELECT sql FROM sqlite_master WHERE tbl_name='runs' "
+                                            "AND type IN ('index','trigger') AND sql IS NOT NULL"))
+                conn.execute(_RUNS.replace("EXISTS runs", "EXISTS runs_m2"))
+                names = ", ".join(columns)
+                conn.execute(f"INSERT INTO runs_m2 ({names}) SELECT {names} FROM runs")
+                conn.execute("DROP TABLE runs")
+                conn.execute("ALTER TABLE runs_m2 RENAME TO runs")
+                for obj in objects:
+                    conn.execute(obj["sql"])
+            else:
+                conn.execute(_RUNS)
+                if columns and "worker_pid" not in columns:
+                    conn.execute("ALTER TABLE runs ADD COLUMN worker_pid INTEGER")
+                if columns and "lease_expires_at" not in columns:
+                    conn.execute("ALTER TABLE runs ADD COLUMN lease_expires_at TEXT")
+            for statement in _SCHEMA.strip().split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            if conn.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("invalid run references")
 
     @_strict
     def create_run(self, run_id: str, package_id: str, package_version: str,
-                   executor_mode: str = SandboxMode.DOCKER.value, status: RunStatus = "pending") -> None:
+                   executor_mode: str = SandboxMode.DOCKER.value, status: RunStatus = "pending", *,
+                   manifest_sha256: Optional[str] = None, package_dir: Optional[str] = None,
+                   request_snapshot: Optional[dict[str, Any]] = None, claim_token: Optional[str] = None) -> None:
         started = _now()
-        finished = started if status in ("completed", "failed") else None
+        finished = started if status in ("completed", "failed", "interrupted") else None
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO runs(run_id, package_id, package_version, status, executor_mode, started_at, finished_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (run_id, package_id, package_version, status, SandboxMode(executor_mode).value, started, finished),
+                "INSERT INTO runs(run_id, package_id, package_version, status, executor_mode, started_at, finished_at, "
+                "manifest_sha256,package_dir,request_snapshot_json,resume_claim_token,worker_pid,lease_expires_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, package_id, package_version, status, SandboxMode(executor_mode).value, started, finished,
+                 manifest_sha256, package_dir, _json(request_snapshot) if request_snapshot is not None else None,
+                 claim_token, os.getpid() if status == "running" else None, _lease_expiry() if status == "running" else None),
             )
 
     @_strict
     def update_run(self, run_id: str, status: RunStatus, summary: Optional[dict[str, Any]] = None,
                    error_message: Optional[str] = None) -> None:
-        terminal = status in ("completed", "failed")
-        with self.connect() as conn:
+        terminal = status in ("completed", "failed", "interrupted")
+        with self._worker_write() as conn:
             cursor = conn.execute(
                 "UPDATE runs SET status=?, finished_at=CASE WHEN ? THEN COALESCE(finished_at, ?) END, "
-                "summary_json=COALESCE(?, summary_json), error_message=? WHERE run_id=?",
-                (status, terminal, _now(), _json(summary) if summary is not None else None, error_message, run_id),
+                "summary_json=COALESCE(?, summary_json), error_message=?, "
+                "resume_claim_token=CASE WHEN ? THEN NULL ELSE resume_claim_token END, "
+                "worker_pid=?,lease_expires_at=? WHERE run_id=?",
+                (status, terminal, _now(), _json(summary) if summary is not None else None, error_message, terminal,
+                 os.getpid() if status == "running" else None, _lease_expiry() if status == "running" else None, run_id),
             )
             if cursor.rowcount == 0:
                 raise KeyError(run_id)
@@ -145,6 +263,105 @@ class Database:
     def delete_run(self, run_id: str) -> bool:
         with self.connect() as conn:
             return conn.execute("DELETE FROM runs WHERE run_id=?", (run_id,)).rowcount == 1
+
+    @_strict
+    def claim_resume(self, run_id: str, claim_token: str) -> bool:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status,worker_pid FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None or row["status"] not in ("running", "failed", "interrupted"):
+                return False
+            if row["status"] == "running" and _worker_alive(row["worker_pid"]):
+                return False
+            return conn.execute(
+                "UPDATE runs SET status='running',resume_claim_token=?,resume_claimed_at=?,finished_at=NULL,"
+                "error_message=NULL,worker_pid=?,lease_expires_at=? WHERE run_id=?",
+                (claim_token, _now(), os.getpid(), _lease_expiry(), run_id),
+            ).rowcount == 1
+
+    @contextmanager
+    def worker_lease(self, run_id: str, claim_token: str) -> Iterator[None]:
+        stopped = Event()
+
+        def renew() -> None:
+            while not stopped.wait(_LEASE_SECONDS / 3):
+                with self.connect() as conn:
+                    if not conn.execute("UPDATE runs SET lease_expires_at=? WHERE run_id=? AND resume_claim_token=?",
+                                        (_lease_expiry(), run_id, claim_token)).rowcount:
+                        return
+
+        heartbeat = Thread(target=renew, daemon=True)
+        heartbeat.start()
+        owner = self._worker.set((run_id, claim_token))
+        try:
+            yield
+        except BaseException:
+            # Status recording can itself fail. Release ownership without overwriting the last event's status.
+            with self.connect() as conn:
+                conn.execute("UPDATE runs SET resume_claim_token=NULL,worker_pid=NULL,lease_expires_at=NULL "
+                             "WHERE run_id=? AND resume_claim_token=?", (run_id, claim_token))
+            raise
+        finally:
+            self._worker.reset(owner)
+            stopped.set()
+            heartbeat.join()
+
+    @contextmanager
+    def _worker_write(self) -> Iterator[sqlite3.Connection]:
+        with self.connect() as conn:
+            claim = self._worker.get()
+            if claim is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute("SELECT 1 FROM runs WHERE run_id=? AND resume_claim_token=?", claim).fetchone():
+                    raise RuntimeError("worker lease was reclaimed")
+            yield conn
+
+    def checkpoints(self, run_id: str) -> dict[str, dict[str, Any]]:
+        with self.connect(read_only=True) as conn:
+            return {row["node_id"]: _decode(row) for row in conn.execute(
+                "SELECT * FROM node_checkpoints WHERE run_id=?", (run_id,))}
+
+    def complete_node(self, run_id: str, node_id: str, node_type: str, output: dict, context: dict,
+                      metrics: dict, artifacts: list, quarantine: list) -> int:
+        with self._worker_write() as conn:
+            now = _now()
+            conn.execute("INSERT INTO node_checkpoints VALUES (?,?,?,?,?,?,?)",
+                         (run_id, node_id, node_type, _json(output), _json(context), _json(metrics), now))
+            for item in quarantine:
+                row = _QuarantineRow.model_validate(item)
+                conn.execute("INSERT INTO quarantine_rows(run_id,node_id,row_index,reason,raw_row_json,"
+                             "editable_columns_json,created_at) VALUES (?,?,?,?,?,?,?)",
+                             (run_id, node_id, row.row_index, row.reason, _json(row.raw_row), _json(row.editable_columns), now))
+            conn.executemany("INSERT INTO artifacts(run_id,name,kind,file_path,sha256,size_bytes,created_at) "
+                             "VALUES (?,?,?,?,?,?,?)", [(run_id, *artifact, now) for artifact in artifacts])
+            return conn.execute(
+                "INSERT INTO step_events(run_id,node_id,node_type,status,rows_in,rows_out,rows_quarantined,"
+                "duration_ms,timestamp) VALUES (?,?,?,'completed',?,?,?,?,?)",
+                (run_id, node_id, node_type, metrics["rows_in"], metrics["rows_out"], metrics["rows_quarantined"],
+                 metrics["duration_ms"], now),
+            ).lastrowid
+
+    def get_operations(self, run_id: str) -> list[dict[str, Any]]:
+        with self.connect(read_only=True) as conn:
+            return [_decode(row) for row in conn.execute(
+                "SELECT * FROM http_operations WHERE run_id=? ORDER BY rowid", (run_id,))]
+
+    def begin_operation(self, run_id: str, node_id: str, operation_id: str, key: str,
+                        wire_key: str, fingerprint: str) -> Optional[dict[str, Any]]:
+        with self._worker_write() as conn:
+            cursor = conn.execute(
+                "INSERT INTO http_operations(operation_id,run_id,node_id,operation_key,wire_idempotency_key,"
+                "request_fingerprint,status,updated_at) VALUES (?,?,?,?,?,?,'sending',?) "
+                "ON CONFLICT(operation_id) DO NOTHING", (operation_id, run_id, node_id, key, wire_key, fingerprint, _now()))
+            if not cursor.rowcount:
+                return _decode(conn.execute("SELECT * FROM http_operations WHERE operation_id=?", (operation_id,)).fetchone())
+            return None
+
+    def set_operation(self, operation_id: str, status: Literal["sending", "unknown", "completed"],
+                      receipt: Any = None) -> None:
+        with self._worker_write() as conn:
+            conn.execute("UPDATE http_operations SET status=?,receipt_json=?,updated_at=? WHERE operation_id=?",
+                         (status, _json(receipt), _now(), operation_id))
 
     def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
         with self.connect(read_only=True) as conn:
@@ -160,7 +377,7 @@ class Database:
                           rows_in: Optional[int] = None, rows_out: Optional[int] = None,
                           rows_quarantined: Optional[int] = None, duration_ms: Optional[int] = None,
                           message: Optional[str] = None) -> int:
-        with self.connect() as conn:
+        with self._worker_write() as conn:
             return conn.execute(
                 "INSERT INTO step_events(run_id,node_id,node_type,status,rows_in,rows_out,rows_quarantined,"
                 "duration_ms,message,timestamp) VALUES (?,?,?,?,?,?,?,?,?,?)",

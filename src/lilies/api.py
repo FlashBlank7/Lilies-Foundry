@@ -10,7 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from .cas import BlobIntegrityError, BlobRecord
-from .runner import RunPayload, RunRequest, RunResult, WorkflowRunner, package_summary
+from .environment import ConnectorBinding
+from .manifest import ResumeIntegrityError
+from .runner import ResumeConflictError, RunPayload, RunRequest, RunResult, WorkflowRunner, package_summary
 from .sandbox import SandboxConfig, SandboxUnavailableError
 
 
@@ -32,7 +34,8 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None) -
 
     @app.exception_handler(RequestValidationError)
     async def invalid_body(request: Request, exc: RequestValidationError) -> JSONResponse:
-        return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return JSONResponse(status_code=400, content={"detail": [{"loc": error["loc"], "type": error["type"]}
+                                                                 for error in exc.errors()]})
 
     @app.get("/health")
     def health():
@@ -66,12 +69,21 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None) -
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc)) from exc
 
-    @app.post("/api/v1/runs")
-    def run(body: RunPayload) -> RunResult:
+    @app.post("/api/v1/environments/connectors")
+    def bind_connector(body: ConnectorBinding) -> ConnectorBinding:
+        return runner.environment.bind_connector(body)
+
+    @app.get("/api/v1/environments/connectors")
+    def list_connectors():
+        return {"connectors": runner.environment.list_connectors()}
+
+    def execute(action, argument) -> RunResult:
         try:
-            return runner.run(RunRequest(**body.model_dump()))
+            return action(argument)
         except Exception as exc:
-            if isinstance(exc, NotImplementedError):
+            if isinstance(exc, (ResumeConflictError, ResumeIntegrityError)):
+                status = 409
+            elif isinstance(exc, NotImplementedError):
                 status = 501
             elif isinstance(exc, SandboxUnavailableError):
                 status = 503
@@ -83,6 +95,20 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None) -
                 raise
             detail = {"run_id": exc.run_id, "error": str(exc)} if hasattr(exc, "run_id") else str(exc)
             raise HTTPException(status, detail) from exc
+
+    @app.post("/api/v1/runs")
+    def run(body: RunPayload) -> RunResult:
+        return execute(runner.run, RunRequest(**body.model_dump()))
+
+    @app.post("/api/v1/runs/{run_id}/resume")
+    def resume(run_id: str) -> RunResult:
+        require_run(run_id)
+        return execute(runner.resume, run_id)
+
+    @app.get("/api/v1/runs/{run_id}/operations")
+    def operations(run_id: str):
+        require_run(run_id)
+        return db.get_operations(run_id)
 
     @app.get("/api/v1/runs")
     def list_runs():

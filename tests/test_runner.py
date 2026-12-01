@@ -62,10 +62,9 @@ def save_manifest(package, document):
     (package / "manifest.json").write_text(json.dumps(document), encoding="utf-8")
 
 
-def disabled_node(kind):
-    config = (dict(prompt_template="", output_schema={}, model_slot="asset") if kind == "llm_step"
-              else dict(connector_slot="test", method="POST", path="/", idempotency_key_template="{id}"))
-    return dict(id="disabled", type=kind, depends_on=["form"], config=config)
+def disabled_node():
+    return dict(id="disabled", type="llm_step", depends_on=["form"],
+                config=dict(prompt_template="", output_schema={}, model_slot="asset"))
 
 
 @pytest.fixture
@@ -339,12 +338,11 @@ def test_derived_total_requires_independent_input_measurement(setup_run, fields,
         runner.run(RunRequest(package_dir=package, inputs=inputs))
 
 
-@pytest.mark.parametrize("kind", ["http_step", "llm_step"])
-def test_disabled_nodes(setup_run, kind):
+def test_disabled_llm_step(setup_run):
     runner, package, doc = setup_run
-    doc["nodes"] = [doc["nodes"][-1], disabled_node(kind)]
+    doc["nodes"] = [doc["nodes"][-1], disabled_node()]
     save_manifest(package, doc)
-    with pytest.raises(NotImplementedError, match=f"Node type '{kind}' is not enabled in Milestone 1"):
+    with pytest.raises(NotImplementedError, match="Node type 'llm_step' is not enabled in Milestone 2"):
         runner.run(RunRequest(package_dir=package, run_id="disabled", inputs={"table": [{"v": 1, "n": "ok"}]}))
     assert runner.db.get_run("disabled")["status"] == "failed"
     assert runner.db.get_step_events("disabled")[-1]["node_id"] == "disabled"

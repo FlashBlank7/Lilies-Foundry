@@ -8,6 +8,8 @@ import math
 import os
 import re
 import stat
+import shutil
+import tempfile
 import time
 import uuid
 from collections import Counter
@@ -24,9 +26,11 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from .cas import BlobStore
 from .db import Database, EventStatus
+from .environment import ConnectorBinding, EnvironmentStore, reject_secret
+from .http_step import AmbiguousHttpOutcomeError, HttpDisconnectError, HttpStepExecutor
 from .manifest import (
-    ColumnMappingSchema, ColumnSpec, GateStepConfig, InputFormConfig, LoadedPackage,
-    NodeType, ParameterSpec, PythonStepConfig, WorkflowNode, load_package,
+    ColumnMappingSchema, ColumnSpec, GateStepConfig, HttpStepConfig, InputFormConfig, LoadedPackage,
+    NodeType, ParameterSpec, PythonStepConfig, ResumeIntegrityError, WorkflowNode, load_package,
 )
 from .sandbox import SandboxConfig, SandboxExecutor, SandboxMode, SandboxRequest, normalize_host_mount_path
 
@@ -35,8 +39,21 @@ class WorkflowInputError(ValueError):
     """Input data does not satisfy the package contract."""
 
 
+class ResumeConflictError(RuntimeError):
+    """A run is already active or complete."""
+
+
 class ConservationAssertionError(ValueError):
     """A gate could not account for its rows or numeric values."""
+
+
+def _safe_failure(exc: Exception, secrets: tuple[str, ...]) -> Exception:
+    for secret in secrets:
+        try:
+            reject_secret(str(exc), secret)
+        except ValueError:
+            return WorkflowInputError("connector credential in diagnostic")
+    return exc
 
 
 class RunPayload(BaseModel):
@@ -258,6 +275,20 @@ class _Inputs:
     files: dict[str, Path] = field(default_factory=dict)
     totals: dict[str, _TableTotals] = field(default_factory=dict)
 
+    def checkpoint(self) -> dict:
+        return {"files": {key: str(path.absolute()) for key, path in self.files.items()},
+                "totals": {key: {"count": table.row_count, "sums": [
+                    [list(cols), str(value), table.unmeasurable.get(cols, {})]
+                    for cols, value in table.numeric_sums.items()]} for key, table in self.totals.items()}}
+
+    @classmethod
+    def restore(cls, output: Record, context: Record) -> _Inputs:
+        totals = {}
+        for key, item in context["totals"].items():
+            totals[key] = _TableTotals(item["count"], {tuple(c): Decimal(v) for c, v, _ in item["sums"]},
+                                       {tuple(c): Counter(u) for c, _, u in item["sums"] if u})
+        return cls(output["inputs"], output["params"], {k: Path(v) for k, v in context["files"].items()}, totals)
+
     def include(self, other: _Inputs) -> None:
         for current, incoming in ((self.tables, other.tables), (self.params, other.params),
                                   (self.files, other.files), (self.totals, other.totals)):
@@ -267,7 +298,28 @@ class _Inputs:
             current.update(incoming)
 
 
-def _form(config: InputFormConfig, request: RunRequest, baselines: set[tuple[str, ...]]) -> _Inputs:
+def _frozen_input(source: Path, staging: Path) -> Path:
+    # Preserve the filename for readers that use its extension. Publish only complete copies.
+    name = hashlib.sha256(os.fsencode(str(source.absolute()))).hexdigest()
+    directory = _output_directory(staging / name)
+    target = _output_directory(directory / source.name)
+    if target.is_file():
+        return target
+    if not source.is_file():
+        raise WorkflowInputError("missing input file")
+    normalize_host_mount_path(source)
+    directory.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
+        pending = Path(temp.name)
+    try:
+        shutil.copyfile(source, pending)
+        os.replace(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return target
+
+
+def _form(config: InputFormConfig, request: RunRequest, baselines: set[tuple[str, ...]], staging: Path) -> _Inputs:
     data = _Inputs()
     mappings = {mapping.table_key: mapping for mapping in config.column_mappings}
     for slot in config.inputs:
@@ -277,11 +329,7 @@ def _form(config: InputFormConfig, request: RunRequest, baselines: set[tuple[str
                 raise WorkflowInputError(f"missing required input {slot.key!r}")
             continue
         if isinstance(value, (str, Path)):
-            value = Path(value)
-            if not value.is_file():
-                raise WorkflowInputError(f"missing input file for {slot.key!r}: {value}")
-            # Apply the mount policy before opening the input on the host.
-            normalize_host_mount_path(value)
+            value = _frozen_input(Path(value), staging)
             data.files[slot.key] = value
         try:
             records, headers, malformed = _read_records(slot.kind, value)
@@ -433,6 +481,16 @@ def _artifact_file(directory: Path, value: Any) -> Path:
     return path
 
 
+def _file_digest(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
 class WorkflowRunner:
     def __init__(self, blob_store: BlobStore, db: Database, sandbox: SandboxExecutor, runs_root: Path):
         self.blob_store = blob_store
@@ -440,6 +498,8 @@ class WorkflowRunner:
         self.sandbox = sandbox
         self.runs_root = Path(runs_root)
         self.db.init_schema()
+        self.environment = EnvironmentStore(db)
+        self.http = HttpStepExecutor(db)
 
     @classmethod
     def from_data_dir(cls, directory: Path, config: Optional[SandboxConfig] = None) -> WorkflowRunner:
@@ -450,7 +510,7 @@ class WorkflowRunner:
                    SandboxExecutor(config), runs_root)
 
     def _python(self, config: PythonStepConfig, package: LoadedPackage, data: _Inputs,
-                upstream: Record, directory: Path, run_id: str) -> Record:
+                upstream: Record, directory: Path) -> tuple[Record, list]:
         directory.mkdir()
         docker = self.sandbox.config.mode == SandboxMode.DOCKER
         if docker and os.name == "posix":
@@ -486,37 +546,87 @@ class WorkflowRunner:
         for spec in package.manifest.output_artifacts:
             if spec.path_key in result.output:
                 path = _artifact_file(directory, result.output[spec.path_key])
-                digest = hashlib.sha256()
-                size = 0
-                with path.open("rb") as stream:
-                    while chunk := stream.read(1024 * 1024):
-                        digest.update(chunk)
-                        size += len(chunk)
-                artifacts.append((spec.name, spec.kind, str(path), digest.hexdigest(), size))
-        for artifact in artifacts:
-            self.db.record_artifact(run_id, *artifact)
-        return result.output
+                artifacts.append((spec.name, spec.kind, str(path), *_file_digest(path)))
+        return result.output, artifacts
 
     def run(self, request: RunRequest, on_event: Optional[Callable[[Record], None]] = None) -> RunResult:
         package = load_package(request.package_dir)
         manifest = package.manifest
-        nodes = manifest.topological_order()
         run_id = uuid.uuid4().hex if request.run_id is None else request.run_id
         if (not re.fullmatch(r"[\w-][\w.-]*", run_id) or run_id.endswith(".")
                 or PureWindowsPath(run_id).is_reserved()):
             raise WorkflowInputError("run_id must be a portable directory name")
-        mode = self.sandbox.config.mode
-        self.db.create_run(run_id, manifest.package_id, manifest.version, mode.value, status="running")
+        bindings = self.environment.bindings(manifest.connector_slots)
+        inputs = {key: str(Path(value).absolute()) if isinstance(value, (Path, str)) else _clean(value)
+                  for key, value in request.inputs.items()}
+        snapshot = dict(inputs=inputs, params=request.params, column_mappings=request.column_mappings,
+                        output_dir=str((request.output_dir or self.runs_root).absolute()),
+                        scopes=self._scopes(bindings), staging_name="inputs-" + uuid.uuid4().hex)
+        for secret in self.environment.secret_values(bindings.values()):
+            reject_secret([snapshot, run_id, str(package.package_dir), manifest.model_dump(mode="json")], secret)
+        claim_token = uuid.uuid4().hex
+        self.db.create_run(run_id, manifest.package_id, manifest.version, self.sandbox.config.mode.value,
+                           status="running", manifest_sha256=package.manifest_sha256,
+                           package_dir=str(package.package_dir), request_snapshot=snapshot, claim_token=claim_token)
+        with self.db.worker_lease(run_id, claim_token):
+            return self._attempt(run_id, request, package, bindings, on_event, snapshot["staging_name"], resume=False)
 
-        def emit(node: WorkflowNode, status: EventStatus, **metrics: Any) -> None:
-            event_id = self.db.append_step_event(run_id, node.id, node.type.value, status, **metrics)
+    @staticmethod
+    def _scopes(bindings: dict[str, ConnectorBinding]) -> dict:
+        return {slot: binding.resume_scope() for slot, binding in bindings.items()}
+
+    def resume(self, run_id: str, on_event: Optional[Callable[[Record], None]] = None) -> RunResult:
+        claim_token = uuid.uuid4().hex
+        if not self.db.claim_resume(run_id, claim_token):
+            if self.db.get_run(run_id) is None:
+                raise KeyError(run_id)
+            raise ResumeConflictError("run is active or already completed")
+        with self.db.worker_lease(run_id, claim_token):
+            return self._resume_claimed(run_id, on_event)
+
+    def _resume_claimed(self, run_id: str, on_event: Optional[Callable[[Record], None]]) -> RunResult:
+        bindings = {}
+        try:
+            saved = self.db.get_run(run_id)
+            snapshot = saved["request_snapshot"]
+            if not snapshot or saved["executor_mode"] != self.sandbox.config.mode.value:
+                raise ResumeIntegrityError("missing snapshot or executor mode changed")
+            package = load_package(Path(saved["package_dir"]), expected_sha256=saved["manifest_sha256"])
+            try:
+                bindings = self.environment.bindings(package.manifest.connector_slots)
+            except ValueError:
+                raise ResumeIntegrityError("connector scope changed") from None
+            if self._scopes(bindings) != snapshot["scopes"]:
+                raise ResumeIntegrityError("connector scope changed")
+            request = RunRequest(package_dir=package.package_dir, run_id=run_id, inputs=snapshot["inputs"],
+                                 params=snapshot["params"], column_mappings=snapshot["column_mappings"],
+                                 output_dir=snapshot["output_dir"])
+        except Exception as exc:
+            error = _safe_failure(exc, self.environment.secret_values(bindings.values()))
+            setattr(error, "run_id", run_id)
+            self.db.update_run(run_id, "failed", error_message=str(error))
+            raise error from None
+        return self._attempt(run_id, request, package, bindings, on_event, snapshot["staging_name"], resume=True)
+
+    def _attempt(self, run_id, request, package, bindings, on_event, staging_name, *, resume: bool) -> RunResult:
+        manifest = package.manifest
+        nodes = manifest.topological_order()
+        mode = self.sandbox.config.mode
+
+        def bound_secrets() -> tuple[str, ...]:
+            return self.environment.secret_values(bindings.values())
+
+        def notify(event_id: int) -> None:
             if on_event is not None:
                 with self.db.connect(read_only=True) as conn:
                     event = dict(conn.execute("SELECT * FROM step_events WHERE id=?", (event_id,)).fetchone())
                 try:
                     on_event(event)
                 except Exception:
-                    logging.getLogger(__name__).exception("Step event observer failed for event %s", event_id)
+                    logging.getLogger(__name__).warning("Step event observer failed for event %s", event_id)
+
+        def emit(node: WorkflowNode, status: EventStatus, **fields: Any) -> None:
+            notify(self.db.append_step_event(run_id, node.id, node.type.value, status, **fields))
 
         outputs: dict[str, Record] = {}
         inputs_by_node: dict[str, _Inputs] = {}
@@ -525,9 +635,21 @@ class WorkflowRunner:
         missing_artifacts = {spec.path_key for spec in manifest.output_artifacts}
         try:
             directory = _output_directory((request.output_dir or self.runs_root) / run_id)
-            directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-            for node in nodes:
-                emit(node, "queued")
+            staging = _output_directory(directory / staging_name)
+            if not resume or not directory.exists():
+                directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+            elif not staging.is_dir() and (not directory.is_dir() or any(directory.iterdir())):
+                raise ResumeIntegrityError("output directory does not belong to this run")
+            staging.mkdir(mode=0o700, exist_ok=resume)
+            checkpoints = self.db.checkpoints(run_id) if resume else {}
+            if resume:
+                for artifact in self.db.get_artifacts(run_id):
+                    path = _output_directory(Path(artifact["file_path"]))
+                    if not path.is_file() or _file_digest(path) != (artifact["sha256"], artifact["size_bytes"]):
+                        raise ResumeIntegrityError("saved artifact missing or changed")
+            else:
+                for node in nodes:
+                    emit(node, "queued")
             forms = [n.typed_config() for n in nodes if n.type == NodeType.input_form]
             baselines = {tuple(rule["input_product_fields"] or [rule["field"]])
                          for node in nodes if node.type == NodeType.gate_step
@@ -536,7 +658,6 @@ class WorkflowRunner:
                        | (request.params.keys() - {p.name for f in forms for p in f.parameters})
                        | (request.column_mappings.keys() - {m.table_key for f in forms for m in f.column_mappings}))
             for index, node in enumerate(nodes):
-                emit(node, "running")
                 started = time.monotonic()
                 try:
                     parents = {parent: outputs[parent] for parent in node.depends_on}
@@ -545,41 +666,67 @@ class WorkflowRunner:
                         data.include(inputs_by_node[parent])
                     inputs_by_node[node.id] = data
                     config = node.typed_config()
+                    if node.id in checkpoints:
+                        saved = checkpoints[node.id]
+                        outputs[node.id] = saved["output"]
+                        metrics[node.id] = saved["metrics"]
+                        if isinstance(config, InputFormConfig):
+                            data.include(_Inputs.restore(saved["output"], saved["context"]))
+                        elif isinstance(config, PythonStepConfig):
+                            missing_artifacts.difference_update(saved["output"])
+                        elif isinstance(config, GateStepConfig):
+                            passed_count = saved["metrics"]["rows_out"]
+                            quarantine_count = saved["metrics"]["rows_quarantined"]
+                        continue
+                    emit(node, "running")
+                    artifacts = []
+                    quarantined = []
+                    context = {}
                     rows_quarantined = 0
                     if isinstance(config, InputFormConfig):
                         if unknown:
                             raise WorkflowInputError(f"undeclared inputs, parameters or mappings: {sorted(unknown)}")
-                        form = _form(config, request, baselines)
+                        form = _form(config, request, baselines, staging)
+                        context = form.checkpoint()
                         data.include(form)
                         output = dict(inputs=form.tables, params=form.params)
                         rows_in = rows_out = sum(map(len, form.tables.values()))
                     elif isinstance(config, PythonStepConfig):
                         counts = [metrics[parent]["rows_out"] for parent in parents]
                         rows_in = sum(counts) if None not in counts else None
-                        output = self._python(config, package, data, parents, directory / f"step-{index}", run_id)
+                        attempt = f"step-{index}-{uuid.uuid4().hex}" if resume else f"step-{index}"
+                        output, artifacts = self._python(config, package, data, parents, directory / attempt)
                         missing_artifacts.difference_update(output)
                         records = output.get("records")
                         rows_out = len(records) if isinstance(records, list) else None
+                    elif isinstance(config, HttpStepConfig):
+                        output = self.http.execute(config, bindings[config.connector_slot], run_id, node.id,
+                                                   parents, data.params, bound_secrets=bound_secrets)
+                        records = output.get("records", output.get("items"))
+                        rows_out = len(records) if isinstance(records, list) else None
+                        rows_in = rows_out if config.source_step else None
                     elif isinstance(config, GateStepConfig):
                         source = parents[config.source_step]
                         output, quarantined = _gate(config, source, inputs_by_node[config.source_step].totals)
-                        self.db.insert_quarantine_rows(run_id, node.id, quarantined)
                         rows_in = len(source[config.records_key])
                         rows_out = len(output["passed_rows"])
                         rows_quarantined = len(quarantined)
                         passed_count = rows_out
                         quarantine_count = rows_quarantined
                     else:
-                        raise NotImplementedError(f"Node type '{node.type.value}' is not enabled in Milestone 1")
+                        raise NotImplementedError(f"Node type '{node.type.value}' is not enabled in Milestone 2")
                     outputs[node.id] = output
                     metrics[node.id] = dict(rows_in=rows_in, rows_out=rows_out, rows_quarantined=rows_quarantined,
                                             duration_ms=int((time.monotonic() - started) * 1000))
+                    for secret in bound_secrets():
+                        reject_secret([output, context, [list(a) for a in artifacts]], secret)
+                    notify(self.db.complete_node(run_id, node.id, node.type.value, output, context,
+                                                 metrics[node.id], artifacts, quarantined))
                 except Exception as exc:
-                    setattr(exc, "run_id", run_id)
+                    error = _safe_failure(exc, bound_secrets())
                     with suppress(Exception):
-                        emit(node, "failed", message=str(exc), duration_ms=int((time.monotonic() - started) * 1000))
-                    raise
-                emit(node, "completed", **metrics[node.id])
+                        emit(node, "failed", message=str(error), duration_ms=int((time.monotonic() - started) * 1000))
+                    raise error from None
             if missing_artifacts:
                 raise ValueError(f"missing declared output artifacts: {sorted(missing_artifacts)}")
             artifacts = self.db.get_artifacts(run_id)
@@ -590,7 +737,9 @@ class WorkflowRunner:
             self.db.update_run(run_id, "completed", summary=summary)
             return result
         except Exception as exc:
-            setattr(exc, "run_id", run_id)
+            error = _safe_failure(exc, bound_secrets())
+            setattr(error, "run_id", run_id)
             with suppress(Exception):
-                self.db.update_run(run_id, "failed", error_message=str(exc))
-            raise
+                status = "interrupted" if isinstance(error, (HttpDisconnectError, AmbiguousHttpOutcomeError)) else "failed"
+                self.db.update_run(run_id, status, error_message=str(error))
+            raise error from None

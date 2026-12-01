@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,7 +16,11 @@ from .cas import validate_sha256
 
 
 class _ManifestModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, hide_input_in_errors=True)
+
+
+class ResumeIntegrityError(ValueError):
+    """The saved workflow no longer describes the requested execution."""
 
 
 class NodeType(str, Enum):
@@ -219,11 +225,87 @@ class LlmStepConfig(_ManifestModel):
         return _package_relative_path(value, "prompts") if value else value
 
 
-class HttpStepConfig(_ManifestModel):
-    connector_slot: str
-    method: str
+HttpMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+
+
+def validate_http_path(path: str) -> str:
+    if (not path.startswith("/") or any(piece in path for piece in ("..", "//", "\\", "#", "?"))
+            or re.search(r"%(2e|2f|5c|25|0[0-9a-f]|1[0-9a-f]|7f)|%(?![0-9a-f]{2})", path, re.I)
+            or " " in path or not path.isprintable()
+            or "." in path.split("/")):
+        raise ValueError("invalid connector path")
+    return path
+
+
+class ConnectorSlotSpec(_ManifestModel):
+    slot: _NonEmptyString
+    required_methods: list[HttpMethod] = Field(default_factory=lambda: ["GET"])
+    required_paths: list[str] = Field(default_factory=list)
+    description: str = ""
+
+    @field_validator("required_paths")
+    @classmethod
+    def paths(cls, paths: list[str]) -> list[str]:
+        return [validate_http_path(path) for path in paths]
+
+
+class HttpPaginationConfig(_ManifestModel):
+    page_param: _NonEmptyString = "page"
+    page_size_param: _NonEmptyString = "page_size"
+    page_size: int = Field(50, ge=1, le=500)
+    items_field: _NonEmptyString = "rows"
+    total_pages_field: _NonEmptyString = "total_pages"
+    max_pages: int = Field(100, ge=1, le=1000)
+
+    @model_validator(mode="after")
+    def distinct_params(self) -> HttpPaginationConfig:
+        if self.page_param == self.page_size_param:
+            raise ValueError("pagination requires distinct query parameters")
+        return self
+
+
+class OutcomeQueryConfig(_ManifestModel):
     path: str
-    idempotency_key_template: str
+    query_param: _NonEmptyString = "idempotency_key"
+    status_field: _NonEmptyString = "status"
+    completed_values: list[_NonEmptyString] = Field(default_factory=lambda: ["completed", "created", "duplicate_ignored"])
+    not_applied_values: list[_NonEmptyString] = Field(default_factory=lambda: ["not_applied", "missing"])
+    receipt_field: _NonEmptyString = "report"
+
+    _path = field_validator("path")(validate_http_path)
+
+    @model_validator(mode="after")
+    def distinct_statuses(self) -> OutcomeQueryConfig:
+        if set(self.completed_values).intersection(self.not_applied_values):
+            raise ValueError("ambiguous outcome status contract")
+        return self
+
+
+class HttpStepConfig(_ManifestModel):
+    connector_slot: _NonEmptyString
+    method: HttpMethod
+    path: str
+    query_params: dict[str, JsonValue] = Field(default_factory=dict)
+    headers: dict[str, str] = Field(default_factory=dict)
+    pagination: Optional[HttpPaginationConfig] = None
+    source_step: Optional[_NonEmptyString] = None
+    records_key: Optional[_NonEmptyString] = None
+    body_template: Optional[dict[str, JsonValue]] = None
+    operation_key_fields: list[_NonEmptyString] = Field(default_factory=list)
+    idempotency_key_template: Optional[_NonEmptyString] = None
+    outcome_query: Optional[OutcomeQueryConfig] = None
+
+    _path = field_validator("path")(validate_http_path)
+
+    @model_validator(mode="after")
+    def validate_dispatch(self) -> HttpStepConfig:
+        if self.method != "GET" and self.pagination is not None:
+            raise ValueError("pagination requires GET")
+        if self.method == "GET" and any((self.source_step, self.body_template is not None, self.outcome_query)):
+            raise ValueError("GET does not support write dispatch")
+        if self.records_key is not None and self.source_step is None:
+            raise ValueError("records_key requires source_step")
+        return self
 
 
 class ModelSlotSpec(_ManifestModel):
@@ -276,7 +358,7 @@ class WorkflowManifest(_ManifestModel):
     description: str = ""
     nodes: list[WorkflowNode]
     model_slots: list[ModelSlotSpec] = Field(default_factory=list)
-    connector_slots: list[dict[str, Any]] = Field(default_factory=list)
+    connector_slots: list[ConnectorSlotSpec] = Field(default_factory=list)
     output_artifacts: list[OutputArtifactSpec] = Field(default_factory=list)
 
     def topological_order(self) -> list[WorkflowNode]:
@@ -317,7 +399,16 @@ class WorkflowManifest(_ManifestModel):
         slots = {model.slot for model in self.model_slots}
         if len(slots) != len(self.model_slots):
             raise ValueError("duplicate model slot")
+        connectors = {spec.slot for spec in self.connector_slots}
+        if len(connectors) != len(self.connector_slots):
+            raise ValueError("duplicate connector slot")
         for node in self.nodes:
+            if node.type == NodeType.http_step:
+                if node.config["connector_slot"] not in connectors:
+                    raise ValueError("unknown connector slot")
+                source = node.config["source_step"]
+                if source is not None and source not in node.depends_on:
+                    raise ValueError("source_step must be a direct dependency")
             if node.type == NodeType.python_step:
                 for slot in node.config["required_blobs"].values():
                     if slot not in slots:
@@ -331,6 +422,7 @@ class WorkflowManifest(_ManifestModel):
 class LoadedPackage:
     package_dir: Path
     manifest: WorkflowManifest
+    manifest_sha256: str
 
 
 def _contained_path(path: Path, directory: Path, *, strict: bool = True) -> Path:
@@ -340,10 +432,14 @@ def _contained_path(path: Path, directory: Path, *, strict: bool = True) -> Path
     return target
 
 
-def load_package(package_dir: Path) -> LoadedPackage:
+def load_package(package_dir: Path, *, expected_sha256: Optional[str] = None) -> LoadedPackage:
     root = Path(package_dir).resolve(strict=True)
     manifest_path = _contained_path(root / "manifest.json", root)
-    manifest = WorkflowManifest.model_validate_json(manifest_path.read_bytes())
+    content = manifest_path.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ResumeIntegrityError("package manifest changed")
+    manifest = WorkflowManifest.model_validate_json(content)
     for node in manifest.nodes:
         if node.type == NodeType.python_step:
             steps = _contained_path(root / "steps", root)
@@ -354,4 +450,4 @@ def load_package(package_dir: Path) -> LoadedPackage:
             template = _contained_path(root / node.config["prompt_template"], root / "prompts", strict=False)
             if template.exists() and not template.is_file():
                 raise ValueError(f"expected a prompt template file at {template}")
-    return LoadedPackage(root, manifest)
+    return LoadedPackage(root, manifest, digest)
