@@ -1,0 +1,135 @@
+{
+  "package_id": "t-smoke",
+  "version": "1.0.0",
+  "name": "Purchase order reconciliation",
+  "nodes": [
+    {
+      "id": "intake",
+      "type": "input_form",
+      "config": {
+        "inputs": [
+          {
+            "key": "shipments",
+            "kind": "records",
+            "column_mapping_key": "shipments"
+          },
+          {
+            "key": "purchase_orders",
+            "kind": "records",
+            "column_mapping_key": "purchase_orders"
+          }
+        ],
+        "column_mappings": [
+          {
+            "table_key": "shipments",
+            "columns": [
+              {
+                "canonical_name": "order_no",
+                "dtype": "string",
+                "aliases": ["po_number", "订单号"],
+                "nullable": false
+              },
+              {
+                "canonical_name": "item",
+                "dtype": "string",
+                "aliases": ["sku", "物料"],
+                "nullable": false
+              },
+              {
+                "canonical_name": "qty",
+                "dtype": "float",
+                "aliases": ["quantity", "数量"],
+                "nullable": false
+              },
+              {
+                "canonical_name": "unit_price",
+                "dtype": "float",
+                "aliases": ["price", "单价"],
+                "nullable": false
+              }
+            ],
+            "allow_extra_columns": false
+          },
+          {
+            "table_key": "purchase_orders",
+            "columns": [
+              {
+                "canonical_name": "order_no",
+                "dtype": "string",
+                "aliases": ["po_number", "订单号"],
+                "nullable": false
+              },
+              {
+                "canonical_name": "item",
+                "dtype": "string",
+                "aliases": ["sku", "物料"],
+                "nullable": false
+              },
+              {
+                "canonical_name": "qty",
+                "dtype": "float",
+                "aliases": ["quantity", "数量"],
+                "nullable": false
+              },
+              {
+                "canonical_name": "unit_price",
+                "dtype": "float",
+                "aliases": ["price", "单价"],
+                "nullable": false
+              }
+            ],
+            "allow_extra_columns": false
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tolerance",
+            "param_type": "float",
+            "default": 0.000001,
+            "min_value": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "reconcile",
+      "type": "python_step",
+      "depends_on": ["intake"],
+      "config": {
+        "script": "steps/reconcile_po.py",
+        "output_keys": ["records", "matched", "mismatched", "unmatched_shipments", "summary", "expected_total_rows", "reconciliation_report"]
+      }
+    },
+    {
+      "id": "reconcile_gate",
+      "type": "gate_step",
+      "depends_on": ["reconcile"],
+      "config": {
+        "source_step": "reconcile",
+        "records_key": "records",
+        "editable_columns": ["order_no", "qty", "unit_price"],
+        "conservation_rules": [
+          {
+            "kind": "row_count"
+          },
+          {
+            "kind": "numeric_sum",
+            "field": "qty"
+          },
+          {
+            "kind": "numeric_sum",
+            "field": "shipment_amount",
+            "input_product_fields": ["qty", "unit_price"]
+          }
+        ]
+      }
+    }
+  ],
+  "output_artifacts": [
+    {
+      "name": "reconciliation_report",
+      "kind": "xlsx",
+      "path_key": "reconciliation_report"
+    }
+  ]
+}

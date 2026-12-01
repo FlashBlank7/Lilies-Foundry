@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lilies"
+version = "0.1.0"
+requires-python = ">=3.9"
+dependencies = ["pydantic>=2.0", "fastapi>=0.100", "uvicorn>=0.20", "openpyxl>=3.0"]
+
+[project.scripts]
+lilies = "lilies.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

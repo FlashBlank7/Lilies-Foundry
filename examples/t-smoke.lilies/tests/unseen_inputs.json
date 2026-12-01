@@ -1,0 +1,127 @@
+{
+  "sample": {
+    "inputs": {
+      "shipments": [
+        {
+          "order_no": "PO-2026-001",
+          "item": "轴承 6204",
+          "qty": 100,
+          "unit_price": 12.5
+        },
+        {
+          "order_no": "PO-2026-002",
+          "item": "密封圈 FKM",
+          "qty": 500,
+          "unit_price": 2.0
+        },
+        {
+          "order_no": "PO-2026-009",
+          "item": "润滑脂 2kg",
+          "qty": 20,
+          "unit_price": 45.0
+        }
+      ],
+      "purchase_orders": [
+        {
+          "order_no": "PO-2026-001",
+          "item": "轴承 6204",
+          "qty": 100,
+          "unit_price": 12.5
+        },
+        {
+          "order_no": "PO-2026-002",
+          "item": "密封圈 FKM",
+          "qty": 500,
+          "unit_price": 1.8
+        }
+      ]
+    }
+  },
+  "unseen": {
+    "inputs": {
+      "shipments": [
+        {
+          "order_no": "PO-2027-100",
+          "item": "法兰 DN50",
+          "qty": 30,
+          "unit_price": 88.0
+        },
+        {
+          "order_no": "PO-2027-101",
+          "item": "垫片 石墨",
+          "qty": 200,
+          "unit_price": 3.5
+        },
+        {
+          "order_no": "PO-2027-777",
+          "item": "手套 防割",
+          "qty": 12,
+          "unit_price": 15.0
+        }
+      ],
+      "purchase_orders": [
+        {
+          "order_no": "PO-2027-100",
+          "item": "法兰 DN50",
+          "qty": 30,
+          "unit_price": 88.0
+        },
+        {
+          "order_no": "PO-2027-101",
+          "item": "垫片 石墨",
+          "qty": 180,
+          "unit_price": 3.5
+        }
+      ]
+    }
+  },
+  "renamed_headers": {
+    "inputs": {
+      "shipments": [
+        {
+          "vendor_po": "VN-422",
+          "part_code": "套管",
+          "shipped_cnt": "10.005",
+          "unit_cost": "3.5"
+        },
+        {
+          "vendor_po": "VN-420",
+          "part_code": "轴套",
+          "shipped_cnt": "7",
+          "unit_cost": "4.25"
+        },
+        {
+          "vendor_po": "VN-999",
+          "part_code": "密封垫",
+          "shipped_cnt": "2",
+          "unit_cost": "11.5"
+        }
+      ],
+      "purchase_orders": [
+        {
+          "订单号": "VN-420",
+          "物料": "轴套",
+          "数量": "10",
+          "单价": "6"
+        },
+        {
+          "订单号": "VN-422",
+          "物料": "套管",
+          "数量": "10",
+          "单价": "3.5"
+        }
+      ]
+    },
+    "column_mappings": {
+      "shipments": {
+        "vendor_po": "order_no",
+        "part_code": "item",
+        "shipped_cnt": "qty",
+        "unit_cost": "unit_price"
+      }
+    },
+    "params": {
+      "tolerance": 0.01
+    }
+  }
+}

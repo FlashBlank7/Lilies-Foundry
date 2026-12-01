@@ -1,0 +1,13 @@
+__pycache__/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+data/blobs/
+*.db
+*.db-wal
+*.db-shm
+*.cbm
+*.safetensors
+*.gguf

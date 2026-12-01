@@ -1,0 +1,159 @@
+{
+  "package_id": "g3-fiber",
+  "version": "1.0.0",
+  "name": "Fiber attenuation inheritance",
+  "description": "The test slice contains 140 rows from the March 2026 attenuation debug exports with synthetic spool IDs, plus 31 controlled rows derived from real measurements to cover scoring, validation and wavelength boundaries.",
+  "model_slots": [
+    {
+      "slot": "attenuation_model",
+      "sha256": "063ca675e61e470a72bc629bb1a7db8bfbd0dbc8edb4af724a2b697933dc8371",
+      "filename": "attenuation_model.cbm"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "intake",
+      "type": "input_form",
+      "config": {
+        "inputs": [
+          {
+            "key": "fiber_batch",
+            "kind": "csv",
+            "column_mapping_key": "fiber_batch"
+          }
+        ],
+        "column_mappings": [
+          {
+            "table_key": "fiber_batch",
+            "columns": [
+              {
+                "canonical_name": "spool_id",
+                "dtype": "string",
+                "aliases": ["小盘号"]
+              },
+              {
+                "canonical_name": "追溯父小盘过程中有跨盘情况",
+                "dtype": "string",
+                "aliases": ["cross_spool_flag", "与父小盘不同大盘"]
+              },
+              {
+                "canonical_name": "追溯父小盘过程中有废料",
+                "dtype": "string",
+                "aliases": ["has_scrap_flag", "追溯父小盘有废料"]
+              },
+              {
+                "canonical_name": "拉丝速度",
+                "dtype": "float",
+                "aliases": ["draw_speed"]
+              },
+              {
+                "canonical_name": "valid1310_jia_dis",
+                "dtype": "float",
+                "aliases": ["dis_1310", "v1310_jia_dis"]
+              },
+              {
+                "canonical_name": "valid1550_jia_dis",
+                "dtype": "float",
+                "aliases": ["dis_1550", "v1550_jia_dis"]
+              },
+              {
+                "canonical_name": "valid1625_jia_dis",
+                "dtype": "float",
+                "aliases": ["dis_1625", "v1625_jia_dis"]
+              },
+              {
+                "canonical_name": "valid1383_jia_dis",
+                "dtype": "float",
+                "aliases": ["dis_1383", "v1383_jia_dis"]
+              },
+              {
+                "canonical_name": "父小盘valid1310衰减外实际",
+                "dtype": "float",
+                "aliases": ["parent_1310", "父小盘v1310衰减外"]
+              },
+              {
+                "canonical_name": "父小盘valid1550衰减外实际",
+                "dtype": "float",
+                "aliases": ["parent_1550", "父小盘v1550衰减外"]
+              },
+              {
+                "canonical_name": "父小盘valid1625衰减外实际",
+                "dtype": "float",
+                "aliases": ["parent_1625", "父小盘v1625衰减外"]
+              },
+              {
+                "canonical_name": "父小盘valid1383衰减外实际",
+                "dtype": "float",
+                "aliases": ["parent_1383", "父小盘v1383衰减外"]
+              },
+              {
+                "canonical_name": "追溯父小盘过程中有废料数量",
+                "dtype": "float",
+                "aliases": ["scrap_count", "与父小盘之间废料数量"]
+              },
+              {
+                "canonical_name": "追溯父小盘过程中有废料长度",
+                "dtype": "float",
+                "aliases": ["scrap_length", "与父小盘之间废料长度"]
+              },
+              {
+                "canonical_name": "parent_grade",
+                "dtype": "string",
+                "aliases": ["父小盘外端分级"]
+              },
+              {
+                "canonical_name": "inner_missing_flag",
+                "dtype": "float",
+                "aliases": ["内端缺失数据"]
+              }
+            ],
+            "allow_extra_columns": false
+          }
+        ],
+        "parameters": [
+          {
+            "name": "prob_threshold",
+            "param_type": "float",
+            "default": 0.5,
+            "min_value": 0,
+            "max_value": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "score_and_filter",
+      "type": "python_step",
+      "depends_on": ["intake"],
+      "config": {
+        "script": "steps/fiber_predict.py",
+        "required_blobs": {
+          "attenuation_model": "attenuation_model"
+        },
+        "output_keys": ["records", "expected_total_rows", "summary", "prediction_report"]
+      }
+    },
+    {
+      "id": "quality_gate",
+      "type": "gate_step",
+      "depends_on": ["score_and_filter"],
+      "config": {
+        "source_step": "score_and_filter",
+        "records_key": "records",
+        "editable_columns": ["拉丝速度", "valid1310_jia_dis", "valid1550_jia_dis", "valid1625_jia_dis", "valid1383_jia_dis", "父小盘valid1310衰减外实际", "父小盘valid1550衰减外实际", "父小盘valid1625衰减外实际", "父小盘valid1383衰减外实际", "追溯父小盘过程中有废料数量", "追溯父小盘过程中有废料长度", "parent_grade", "inner_missing_flag"],
+        "conservation_rules": [
+          {
+            "kind": "row_count"
+          }
+        ]
+      }
+    }
+  ],
+  "output_artifacts": [
+    {
+      "name": "prediction_report",
+      "kind": "csv",
+      "path_key": "prediction_report"
+    }
+  ]
+}
