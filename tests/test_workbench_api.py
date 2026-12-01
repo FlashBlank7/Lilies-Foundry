@@ -22,7 +22,7 @@ from lilies.cli import main
 from lilies.db import Database
 from lilies.manifest import InputSlotSpec
 from lilies.sandbox import SandboxConfig, SandboxExecutor, SandboxMode
-from test_runner import ASSET, SCRIPT, disabled_node, make_package, save_manifest
+from test_runner import ASSET, SCRIPT, unbound_node, make_package, save_manifest
 
 
 def exchange(app, method, url, body=None):
@@ -106,7 +106,9 @@ def test_static_and_catalog(station):
         assert code == 200 and mime in headers[b"content-type"]
         assert all(term not in data.lower() for term in (b"draggable", b"ondrop", b"contenteditable", b"monaco", b"workflow builder"))
         if path == "/":
-            for name in ("dag-panel", "intake-panel", "quarantine-panel", "results-panel", "btn-rerun-quarantine"):
+            for name in ("dag-panel", "intake-panel", "quarantine-panel", "results-panel", "btn-rerun-quarantine",
+                         "contract-health-badge", "copilot-panel", "copilot-messages", "copilot-input", "btn-copilot-send",
+                         "btn-copilot-guide", "btn-copilot-explain"):
                 assert f'id="{name}"'.encode() in data
     for path in ("/static/%2e%2e/api.py", "/static/%2e%2e%5capi.py", "/static/index.html"):
         assert exchange(app, "GET", path)[0] == 404
@@ -270,16 +272,16 @@ def test_branch_review_keeps_independent_intake_and_claims_once(station):
     assert checkpoints["other"]["output"]["inputs"]["table"] == original
 
 
-def test_async_rejects_disabled_node_and_wrong_upload_kind(station):
+def test_async_rejects_unbound_node_and_wrong_upload_kind(station):
     app, package, _ = station
     _, file = upload(app, "data.csv", b"v,n\n1,ok")
     body = dict(package_dir=str(package), inputs={"table": {"upload_id": file["upload_id"]}})
     assert exchange(app, "POST", "/api/v1/runs/async", body)[0] == 400
     doc = json.loads((package / "manifest.json").read_text())
-    doc["nodes"].append(disabled_node())
+    doc["nodes"].append(unbound_node())
     save_manifest(package, doc)
     body["inputs"] = {"table": [{"v": 4, "n": "ok"}]}
-    assert exchange(app, "POST", "/api/v1/runs/async", body)[0] == 501
+    assert exchange(app, "POST", "/api/v1/runs/async", body)[0] == 503
 
 
 def test_headerless_sheet_recent_upload_and_frozen_row_edit(station):
@@ -420,14 +422,14 @@ def test_catalog_boundary_and_preflight_before_connectors(tmp_path, endpoint):
     doc["connector_slots"] = [dict(slot="unbound")]
     doc["nodes"].append(dict(id="remote", type="http_step", config=dict(
         connector_slot="unbound", method="GET", path="/items")))
-    doc["nodes"].append(dict(disabled_node(), depends_on=["remote", "compute"]))
+    doc["nodes"].append(dict(unbound_node(), depends_on=["remote", "compute"]))
     save_manifest(package, doc)
     code, error, _ = exchange(app, "POST", endpoint, dict(package_id="demo", inputs={}))
-    assert code == 501
+    assert code == 503
     if endpoint.endswith("/async"):
         assert exchange(app, "GET", "/api/v1/runs")[1]["runs"] == []
     else:
         base = "/api/v1/runs/" + error["detail"]["run_id"]
         assert exchange(app, "GET", base + "/operations")[1] == []
         event, = exchange(app, "GET", base + "/events")[1]
-        assert (event["node_id"], event["status"]) == ("disabled", "failed")
+        assert (event["node_id"], event["status"]) == ("unbound", "failed")

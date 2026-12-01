@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
@@ -24,8 +24,10 @@ from starlette.concurrency import run_in_threadpool
 
 from . import __version__
 from .cas import BlobIntegrityError, BlobRecord
-from .environment import ConnectorBinding
+from .copilot import ChatRequest, OperatorCopilot
+from .environment import ConnectorBinding, CopilotPolicy
 from .manifest import ResumeIntegrityError, load_package
+from .model_host import AdapterRegistration, MockModelRegistration, ModelRegistration, ModelUnavailableError
 from .runner import (ResumeConflictError, RunPayload, RunRequest, RunResult, WorkflowRunner,
                      _STORED_UNMAPPED_SOURCE_INDEX, _output_directory, inspect_input, package_summary)
 from .sandbox import SandboxConfig, SandboxUnavailableError
@@ -136,20 +138,35 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
             conn.execute("INSERT OR IGNORE INTO registered_packages VALUES (?)", (info["package_dir"],))
         return info
 
-    @app.get("/api/v1/packages")
-    def packages():
+    def catalog(*, deployed_only=False):
         with db.connect(read_only=True) as conn:
             paths = {Path(row[0]) for row in conn.execute("SELECT package_dir FROM registered_packages")}
         paths.update(path.resolve() for path in packages_dir.glob("*.lilies") if path.is_dir())
         catalog, errors = [], []
         for path in sorted(paths):
-            if enforce_catalog and not inside_catalog(path.resolve()):
+            if (enforce_catalog or deployed_only) and not inside_catalog(path.resolve()):
                 continue
             try:
                 catalog.append(_package_info(path))
             except (ValueError, OSError) as exc:
                 errors.append(dict(package_dir=str(path), error=str(exc)))
         return dict(packages=catalog, errors=errors)
+
+    @app.get("/api/v1/packages")
+    def packages():
+        return catalog()
+
+    def deployed_path(package_id: str) -> Path:
+        matches = [Path(p["package_dir"]) for p in catalog(deployed_only=True)["packages"]
+                   if p["package_id"] == package_id]
+        if not matches:
+            raise HTTPException(404, "unknown deployed package id")
+        if len(matches) != 1:
+            raise HTTPException(409, "ambiguous deployed package id")
+        path = matches[0].resolve(strict=True)
+        if not inside_catalog(path):
+            raise HTTPException(403, "package is outside the deployed catalog")
+        return path
 
     @lru_cache(maxsize=32)
     def upload_inventory(path: Path, mtime_ns: int, size: int):
@@ -242,8 +259,8 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
         except (ValueError, OSError, csv.Error) as exc:
             raise HTTPException(400, str(exc)) from exc
 
-    def resolve_request(body: _RunSelection) -> RunRequest:
-        if enforce_catalog:
+    def resolve_request(body: _RunSelection, *, deployed_only: bool = False) -> RunRequest:
+        if enforce_catalog or deployed_only:
             if "output_dir" in body.model_fields_set:
                 raise HTTPException(403, "output_dir is managed by the appliance")
             if any(isinstance(value, str) for value in body.inputs.values()):
@@ -251,13 +268,7 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
         if body.package_dir is not None:
             path_to_package = checked_package(body.package_dir)
         else:
-            matches = [Path(item["package_dir"]) for item in packages()["packages"]
-                       if item["package_id"] == body.package_id and inside_catalog(Path(item["package_dir"]))]
-            if not matches:
-                raise HTTPException(404, "unknown deployed package id")
-            if len(matches) != 1:
-                raise HTTPException(409, "ambiguous deployed package id")
-            path_to_package = checked_package(matches[0])
+            path_to_package = deployed_path(body.package_id)
         inputs = dict(body.inputs)
         slots = None
         for key, value in inputs.items():
@@ -318,6 +329,14 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
     def list_connectors():
         return {"connectors": runner.environment.list_connectors()}
 
+    @app.get("/api/v1/environments/copilot-policy")
+    def get_copilot_policy() -> CopilotPolicy:
+        return runner.environment.get_copilot_policy()
+
+    @app.put("/api/v1/environments/copilot-policy")
+    def set_copilot_policy(body: CopilotPolicy) -> CopilotPolicy:
+        return runner.environment.set_copilot_policy(body)
+
     def execute(action, *args, **kwargs):
         try:
             return action(*args, **kwargs)
@@ -328,7 +347,7 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
                 status = 404
             elif isinstance(exc, NotImplementedError):
                 status = 501
-            elif isinstance(exc, SandboxUnavailableError):
+            elif isinstance(exc, (SandboxUnavailableError, ModelUnavailableError)):
                 status = 503
             elif isinstance(exc, (ValueError, FileNotFoundError, NotADirectoryError, IsADirectoryError)):
                 status = 400
@@ -338,6 +357,49 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
                 raise
             detail = {"run_id": exc.run_id, "error": str(exc)} if hasattr(exc, "run_id") else str(exc)
             raise HTTPException(status, detail) from exc
+
+    @app.get("/api/v1/models")
+    def models():
+        return runner.model_registry.list_models()
+
+    @app.post("/api/v1/models")
+    def register_model(body: Union[MockModelRegistration, ModelRegistration]):
+        return execute(runner.model_registry.register_model, body)
+
+    @app.post("/api/v1/models/adapters")
+    def bind_adapter(body: AdapterRegistration):
+        return execute(runner.model_registry.bind_adapter, body)
+
+    def list_deployed_packages():
+        result = []
+        for p in catalog(deployed_only=True)["packages"]:
+            nodes = runner.contract_health(load_package(Path(p["package_dir"])))
+            states = {h["status"] for h in nodes.values()}
+            status = next((s for s in ("red", "amber", "unpinned", "green") if s in states), "lite")
+            result.append(dict(package_id=p["package_id"], name=p["name"], version=p["version"],
+                               node_count=len(p["nodes"]), status=status, contract_health=nodes))
+        return result
+
+    def inspect_package_inputs(package_id):
+        package = load_package(deployed_path(package_id))
+        return {n.id: n.config for n in package.manifest.nodes if n.type.value == "input_form"}
+
+    def trigger_package(package_id, inputs, **options):
+        selection = _RunSelection(package_id=package_id, inputs=inputs, **options)
+        result = runner.run(resolve_request(selection, deployed_only=True))
+        return dict(run_id=result.run_id, status=result.status)
+
+    copilot = OperatorCopilot(runner.model_host, list_deployed_packages, inspect_package_inputs, trigger_package, db)
+    app.state.copilot = copilot
+
+    @app.get("/api/v1/contracts/health")
+    def contract_health(package_id: str):
+        package = execute(load_package, deployed_path(package_id))
+        return dict(package_id=package_id, nodes=execute(runner.contract_health, package), copilot=execute(copilot.health))
+
+    @app.post("/api/v1/copilot/chat")
+    def chat(body: ChatRequest):
+        return execute(copilot.chat, body)
 
     @app.post("/api/v1/runs")
     def run(body: _RunSelection) -> RunResult:

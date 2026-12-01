@@ -30,8 +30,10 @@ from .environment import ConnectorBinding, EnvironmentStore, reject_secret
 from .http_step import AmbiguousHttpOutcomeError, HttpDisconnectError, HttpStepExecutor
 from .manifest import (
     ColumnMappingSchema, ColumnSpec, GateStepConfig, HttpStepConfig, InputFormConfig, LoadedPackage,
-    NodeType, ParameterSpec, PythonStepConfig, ResumeIntegrityError, WorkflowNode, load_package,
+    LlmStepConfig, NodeType, ParameterSpec, PythonStepConfig, ResumeIntegrityError, WorkflowNode, load_package,
 )
+from .model_host import (ContractHashMismatchError, LiliesModelHost, ModelOutputError, ModelRegistry,
+                         ModelUnavailableError, evaluate_contract_health)
 from .sandbox import SandboxConfig, SandboxExecutor, SandboxMode, SandboxRequest, normalize_host_mount_path
 
 
@@ -602,7 +604,7 @@ def _source_index(row: Record, index: int, indices: Sequence[Optional[int]]) -> 
 
 
 def _gate(config: GateStepConfig, source: Record, data: _Inputs,
-          source_indices: Sequence[Optional[int]]) -> tuple[Record, list[Record], dict]:
+          source_indices: Sequence[Optional[int]], source_table: Optional[str] = None) -> tuple[Record, list[Record], dict]:
     records = source.get(config.records_key)
     if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
         raise ConservationAssertionError(f"expected a list of records at {config.records_key!r}")
@@ -610,7 +612,7 @@ def _gate(config: GateStepConfig, source: Record, data: _Inputs,
     quarantine = []
     origins = []
     # Prefer the named table, otherwise use the first declared, supplied input.
-    key = config.records_key if config.records_key in data.totals else next(iter(data.totals), None)
+    key = source_table or (config.records_key if config.records_key in data.totals else next(iter(data.totals), None))
     primary = data.totals.get(key)
     for index, row in enumerate(records):
         origin = _source_index(row, index, source_indices)
@@ -775,6 +777,21 @@ def main(context):
 '''
 
 
+def _python_source_table(node, output, contexts, tables, context):
+    if "_lilies_source_table" in output:
+        table = output["_lilies_source_table"]
+        if not isinstance(table, str) or table not in tables:
+            raise WorkflowInputError("unknown _lilies_source_table in Python output")
+    else:
+        sources = {contexts[parent]["source_table"] for parent in node.depends_on if "source_table" in contexts[parent]}
+        if not sources:
+            return
+        if len(sources) != 1:
+            raise WorkflowInputError("multiple source tables require an explicit _lilies_source_table")
+        table = sources.pop()
+    context["source_table"] = table
+
+
 class WorkflowRunner:
     def __init__(self, blob_store: BlobStore, db: Database, sandbox: SandboxExecutor, runs_root: Path):
         self.blob_store = blob_store
@@ -784,6 +801,88 @@ class WorkflowRunner:
         self.db.init_schema()
         self.environment = EnvironmentStore(db)
         self.http = HttpStepExecutor(db)
+        self.model_registry = ModelRegistry(db, blob_store)
+        self.model_host = LiliesModelHost(self.model_registry)
+
+    def _model_binding(self, config: LlmStepConfig, package: LoadedPackage):
+        binding = self.model_registry.resolve(config.model_slot)
+        slot = next((s for s in package.manifest.model_slots if s.slot == config.model_slot), None)
+        if slot is not None:
+            self.blob_store.resolve(slot.sha256, verify=True)
+            digest = binding.adapter.blob_sha256 if binding.adapter else binding.model.base_blob_sha256
+            if digest != slot.sha256:
+                raise ValueError("bound model weights differ from the package weight digest")
+        return binding
+
+    def contract_health(self, package: LoadedPackage) -> dict:
+        nodes = {}
+        for node in package.manifest.nodes:
+            if node.type != NodeType.llm_step:
+                continue
+            config = node.typed_config()
+            try:
+                expected = self._model_binding(config, package).expected_hash
+                bound = True
+            except ModelUnavailableError:
+                expected, bound = None, False
+            health = evaluate_contract_health(config.context_policy, [], config.output_schema, expected,
+                                              enforce=config.enforce_contract_hash)
+            nodes[node.id] = dict(health.model_dump(), bound=bound)
+        return nodes
+
+    def _checked_model(self, config: LlmStepConfig, package: LoadedPackage):
+        binding = self._model_binding(config, package)
+        health = evaluate_contract_health(config.context_policy, [], config.output_schema, binding.expected_hash,
+                                          enforce=config.enforce_contract_hash)
+        if config.enforce_contract_hash and health.matched is not True:
+            raise ContractHashMismatchError(health.message)
+        return binding, health
+
+    def _llm(self, config: LlmStepConfig, package: LoadedPackage, data: _Inputs, parents: Record, contexts: Record):
+        binding, health = self._checked_model(config, package)
+        system = "Return a JSON object."
+        if config.prompt_template:
+            path = (package.package_dir / config.prompt_template).resolve(strict=True)
+            if not path.is_relative_to(package.package_dir / "prompts"):
+                raise ValueError("prompt template is outside the package prompts directory")
+            system = path.read_text(encoding="utf-8")
+        system += "\n" + json.dumps(dict(context_policy=config.context_policy, output_schema=config.output_schema),
+                                     ensure_ascii=False, allow_nan=False)
+        context = {"contract_health": health.model_dump()}
+
+        def infer(payload):
+            return self.model_host.complete_json(binding, system, json.dumps(payload, ensure_ascii=False,
+                                                                             allow_nan=False), config.output_schema)
+
+        if config.source_step is None:
+            output = infer(dict(inputs=data.tables, params=data.params))
+            records = output.get("records")
+            return output, context, sum(map(len, data.tables.values())), len(records) if isinstance(records, list) else 1
+        parent = parents[config.source_step]
+        source = parent.get(config.records_key)
+        indices = contexts[config.source_step].get("source_indices", {}).get(config.records_key)
+        parent_context = contexts[config.source_step]
+        if "totals" in parent_context:
+            source = parent["inputs"].get(config.records_key)
+            if isinstance(source, list):
+                indices = list(range(len(source)))
+                context["source_table"] = config.records_key
+        elif "source_table" in parent_context:
+            context["source_table"] = parent_context["source_table"]
+        if not isinstance(source, list) or any(not isinstance(row, dict) for row in source):
+            raise WorkflowInputError("llm_step source must contain a list of records")
+        records = []
+        for row in source:
+            try:
+                result = infer(dict(row=row, params=data.params))
+                records.append({**row, config.output_field: result} if config.output_field else {**row, **result})
+            except ModelOutputError as exc:
+                if not config.quarantine_on_error:
+                    raise
+                records.append(dict(row, quarantined=True, quarantine_reason=str(exc)))
+        if indices is not None:
+            context["source_indices"] = {"records": indices}
+        return {"records": records}, context, len(source), len(records)
 
     @classmethod
     def from_data_dir(cls, directory: Path, config: Optional[SandboxConfig] = None) -> WorkflowRunner:
@@ -859,13 +958,15 @@ class WorkflowRunner:
             raise WorkflowInputError("run_id must be a portable directory name")
         for node in manifest.nodes:
             if node.type == NodeType.llm_step:
-                error = NotImplementedError("Node type 'llm_step' is not enabled in Milestone 2 or 3")
-                if not background:
-                    self.db.create_run(run_id, manifest.package_id, manifest.version, self.sandbox.config.mode.value,
-                                       status="failed", package_dir=str(package.package_dir),
-                                       preflight_failure=(node.id, node.type, str(error)))
-                    error.run_id = run_id
-                raise error
+                try:
+                    self._checked_model(node.typed_config(), package)
+                except (ModelUnavailableError, ValueError, FileNotFoundError) as error:
+                    if not background:
+                        self.db.create_run(run_id, manifest.package_id, manifest.version, self.sandbox.config.mode.value,
+                                           status="failed", package_dir=str(package.package_dir),
+                                           preflight_failure=(node.id, node.type, str(error)))
+                        error.run_id = run_id
+                    raise
         bindings = self.environment.bindings(manifest.connector_slots)
         inputs = {key: str(Path(value).absolute()) if isinstance(value, (Path, str)) else _clean(value)
                   for key, value in request.inputs.items()}
@@ -900,6 +1001,7 @@ class WorkflowRunner:
         checkpoints = self.db.checkpoints(run_id)
         replay, versions = {}, {}
         origins: dict[str, dict[str, set[str]]] = {}
+        contexts = {key: checkpoint["context"] for key, checkpoint in checkpoints.items()}
         for node in package.manifest.topological_order():
             tables: dict[str, set[str]] = {}
             for dep in node.depends_on:
@@ -915,6 +1017,8 @@ class WorkflowRunner:
                                                          for key, totals in context["totals"].items()})
                 for key in saved["output"]["inputs"]:
                     tables.setdefault(key, set()).add(node.id)
+            elif node.type == NodeType.python_step and node.id in checkpoints and "source_table" not in contexts[node.id]:
+                _python_source_table(node, checkpoints[node.id]["output"], contexts, tables, contexts[node.id])
             origins[node.id] = tables
         nodes = {n.id: n for n in package.manifest.nodes}
         for row in self.db.get_quarantine_rows(run_id):
@@ -922,11 +1026,13 @@ class WorkflowRunner:
                 continue
             gate = nodes[row["node_id"]].config
             source = origins[gate["source_step"]]
-            key = gate["records_key"] if gate["records_key"] in source else next(iter(source), None)
+            context = checkpoints[gate["source_step"]]["context"]
+            key = context.get("source_table")
+            if key is None:
+                key = gate["records_key"] if gate["records_key"] in source else next(iter(source), None)
             index = row["source_row_index"]
             if key is not None and index != _STORED_UNMAPPED_SOURCE_INDEX:
                 # Older runs could persist an output position as the source index.
-                context = checkpoints[gate["source_step"]]["context"]
                 lineage = context.get("source_indices", {}).get(gate["records_key"], ())
                 if _source_index(row["raw_row"], row["row_index"], lineage) is None:
                     index = _matching_source_index(row["raw_row"], replay[next(iter(source[key]))]["tables"][key])
@@ -1061,6 +1167,8 @@ class WorkflowRunner:
                             data.include(_Inputs.restore(saved["output"], saved["context"]))
                         elif isinstance(config, PythonStepConfig):
                             missing_artifacts.difference_update(saved["output"])
+                            if "source_table" not in saved["context"]:
+                                _python_source_table(node, saved["output"], contexts, data.tables, saved["context"])
                         elif isinstance(config, GateStepConfig):
                             passed_count = saved["metrics"]["rows_out"]
                             quarantine_count = saved["metrics"]["rows_quarantined"]
@@ -1084,9 +1192,12 @@ class WorkflowRunner:
                         attempt = f"step-{index}-{uuid.uuid4().hex}" if resume else f"step-{index}"
                         output, artifacts, context["source_indices"] = self._python(
                             config, package, data, parents, directory / attempt, staging, contexts)
+                        _python_source_table(node, output, contexts, data.tables, context)
                         missing_artifacts.difference_update(output)
                         records = output.get("records")
                         rows_out = len(records) if isinstance(records, list) else None
+                    elif isinstance(config, LlmStepConfig):
+                        output, context, rows_in, rows_out = self._llm(config, package, data, parents, contexts)
                     elif isinstance(config, HttpStepConfig):
                         output = self.http.execute(config, bindings[config.connector_slot], run_id, node.id,
                                                    parents, data.params, bound_secrets=bound_secrets)
@@ -1094,6 +1205,8 @@ class WorkflowRunner:
                         rows_out = len(records) if isinstance(records, list) else None
                         rows_in = rows_out if config.source_step else None
                         if config.source_step:
+                            if "source_table" in contexts[config.source_step]:
+                                context["source_table"] = contexts[config.source_step]["source_table"]
                             indices = contexts[config.source_step].get("source_indices", {}).get(config.records_key or "records")
                             if indices is not None:
                                 # Batch writes return one receipt per request, in request order.
@@ -1101,19 +1214,23 @@ class WorkflowRunner:
                     elif isinstance(config, GateStepConfig):
                         source = parents[config.source_step]
                         indices = contexts[config.source_step].get("source_indices", {}).get(config.records_key, ())
+                        if "source_table" in contexts[config.source_step]:
+                            context["source_table"] = contexts[config.source_step]["source_table"]
                         output, quarantined, context["source_indices"] = _gate(
-                            config, source, inputs_by_node[config.source_step], indices)
+                            config, source, inputs_by_node[config.source_step], indices, context.get("source_table"))
                         rows_in = len(source[config.records_key])
                         rows_out = len(output["passed_rows"])
                         rows_quarantined = len(quarantined)
                         passed_count = rows_out
                         quarantine_count = rows_quarantined
                     else:
-                        raise NotImplementedError(f"Node type '{node.type.value}' is not enabled in Milestone 2 or 3")
+                        raise ValueError(f"unsupported node configuration for {node.id!r}")
                     outputs[node.id] = output
                     contexts[node.id] = context
                     metrics[node.id] = dict(rows_in=rows_in, rows_out=rows_out, rows_quarantined=rows_quarantined,
                                             duration_ms=int((time.monotonic() - started) * 1000))
+                    if context.get("contract_health", {}).get("status") == "amber":
+                        metrics[node.id]["contract_warning"] = context["contract_health"]["message"]
                     for secret in bound_secrets():
                         reject_secret([output, context, [list(a) for a in artifacts]], secret)
                     for row in quarantined:
@@ -1131,6 +1248,9 @@ class WorkflowRunner:
             artifacts = self.db.get_artifacts(run_id)
             summary = dict(nodes=metrics, passed_count=passed_count, quarantined_count=quarantine_count,
                            conservation_passed=True, artifacts=artifacts)
+            warnings = {node: item["contract_warning"] for node, item in metrics.items() if "contract_warning" in item}
+            if warnings:
+                summary["contract_warnings"] = warnings
             step_numbers = {node: {k: v for k, v in output["summary"].items() if type(v) in (int, float)}
                             for node, output in outputs.items() if isinstance(output.get("summary"), dict)}
             if step_numbers:

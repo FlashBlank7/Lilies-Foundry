@@ -13,6 +13,7 @@
     <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
     <h1>Lilies Appliance <span>· 工作流运行台</span></h1>
     <span class="mode" id="mode">连接中</span>
+    <span id="contract-health-badge" class="pill" role="status">读取契约中</span>
   </header>
   <main>
     <section class="toolbar" aria-label="工作区选择">
@@ -45,6 +46,18 @@
           <div class="metrics"><div>运行状态<strong id="metric-status">待运行</strong></div><div>通过行数<strong id="metric-passed">—</strong></div><div>隔离行数<strong id="metric-quarantined">—</strong></div><div>守恒校验<strong id="metric-conservation">—</strong></div></div>
           <div id="step-numbers"></div><div id="downloads"></div>
         </section>
+        <details id="copilot-panel" class="panel">
+          <summary class="panel-title">Operator Copilot · 操作助手</summary>
+          <div id="copilot-messages" role="log" aria-live="polite"></div>
+          <form id="copilot-form">
+            <label>操作问题<textarea id="copilot-input" rows="2" maxlength="65536" required></textarea></label>
+            <div class="actions">
+              <button type="button" id="btn-copilot-guide">填参引导</button>
+              <button type="button" id="btn-copilot-explain">解释当前异常行</button>
+              <button class="primary" id="btn-copilot-send">发送</button>
+            </div>
+          </form>
+        </details>
       </div>
     </div>
   </main>

@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 from threading import Lock
-from typing import Any, Iterable, Literal, Optional
+from typing import Any, Iterable, Literal, Optional, get_args
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
@@ -163,6 +163,22 @@ def authorize_request(binding: ConnectorBinding, method: str, path: str,
     return result
 
 
+CopilotTool = Literal["list_deployed_packages", "inspect_package_inputs", "trigger_deployed_workflow",
+                      "explain_run_quarantine"]
+
+
+class CopilotPolicy(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    copilot_allowed_tools: list[CopilotTool]
+
+    @field_validator("copilot_allowed_tools")
+    @classmethod
+    def unique_grants(cls, tools):
+        if len(tools) != len(set(tools)):
+            raise ValueError("duplicate Copilot tool grant")
+        return tools
+
+
 class EnvironmentStore:
     # Fresh runners in this process share history only for the same database.
     _history: dict[Path, set[str]] = {}
@@ -170,6 +186,19 @@ class EnvironmentStore:
 
     def __init__(self, db: Database):
         self.db = db
+
+    def get_copilot_policy(self) -> CopilotPolicy:
+        with self.db.connect(read_only=True) as conn:
+            row = conn.execute("SELECT copilot_allowed_tools_json FROM copilot_policy WHERE singleton=1").fetchone()
+        grants = json.loads(row[0]) if row else list(get_args(CopilotTool))
+        return CopilotPolicy(copilot_allowed_tools=grants)
+
+    def set_copilot_policy(self, policy: CopilotPolicy) -> CopilotPolicy:
+        policy = CopilotPolicy.model_validate(policy.model_dump())
+        with self.db.connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO copilot_policy(singleton,copilot_allowed_tools_json) VALUES(1,?)",
+                         (canonical(policy.copilot_allowed_tools),))
+        return policy
 
     @classmethod
     def _remember_secret(cls, path: Path, value: str) -> None:

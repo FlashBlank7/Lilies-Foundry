@@ -5,6 +5,39 @@ const labels = {idle:"待启动", pending:"等待中", queued:"已排队", runni
   failed:"失败", interrupted:"已中断", reviewed:"已保存", resubmitted:"已提交"};
 let catalog = [], activePackage, runId = "", epoch = 0, timer, busy = false;
 let slots = [], parameters = [], reviews = [], uploadsPending = 0, recentUploads = [];
+let contractNodes = {}, healthTicket = 0, chatPending = false;
+const healthLabels = {green:"契约一致 (GREEN)", amber:"契约漂移预警 (AMBER)", red:"契约不匹配 (RED)",
+  unpinned:"未固定契约 (UNPINNED)", lite:"无大模型节点 (LITE)"};
+
+function light(badge, health) {
+  badge.dataset.health = health.status;
+  badge.textContent = healthLabels[health.status];
+  badge.title = [health.message, health.actual_hash, health.expected_hash].filter(Boolean).join("\n");
+}
+async function refreshHealth(pkg) {
+  const ticket = ++healthTicket, badge = $("contract-health-badge");
+  contractNodes = {}; badge.textContent = pkg ? "读取契约中" : "未选择工作流";
+  badge.removeAttribute("data-health"); badge.title = "";
+  for (const item of $("dag-nodes").querySelectorAll(".contract-light")) {
+    item.textContent = "待检查"; item.removeAttribute("data-health"); item.title = "";
+  }
+  if (!pkg) return;
+  try {
+    const data = await request("/contracts/health?package_id=" + encodeURIComponent(pkg.package_id));
+    if (ticket !== healthTicket) return;
+    contractNodes = data.nodes;
+    const nodes = Object.values(contractNodes);
+    const status = ["red","amber","unpinned","green"].find(s => nodes.some(n => n.status === s));
+    light(badge, nodes.find(n => n.status === status) || {status:"lite"});
+    badge.title += "\nCopilot · " + data.copilot.status + " · " + data.copilot.actual_hash;
+    for (const card of $("dag-nodes").children) {
+      const nodeBadge = card.querySelector(".contract-light");
+      if (nodeBadge && contractNodes[card.dataset.nodeId]) light(nodeBadge, contractNodes[card.dataset.nodeId]);
+    }
+  } catch (err) {
+    if (ticket === healthTicket) { badge.textContent = "契约状态不可用"; badge.title = err.message; }
+  }
+}
 
 function el(tag, text, cls) {
   const item = document.createElement(tag);
@@ -38,6 +71,11 @@ function renderDag(events = []) {
     card.dataset.nodeId = node.id; card.dataset.nodeStatus = state;
     const head = el("div",undefined,"node-head");
     head.append(el("strong",node.title || node.id),el("span",labels[state],"pill"));
+    if (node.type === "llm_step") {
+      const badge = el("span","待检查","pill contract-light");
+      if (contractNodes[node.id]) light(badge,contractNodes[node.id]);
+      head.append(badge);
+    }
     card.append(head,el("span",node.type,"pill"),el("div",
       "输入 " + (event.rows_in ?? "—") + " / 输出 " + (event.rows_out ?? "—") + " / 隔离 " +
       (event.rows_quarantined ?? "—") + " · " + (event.duration_ms ?? "—") + " ms","meta"));
@@ -195,6 +233,7 @@ function parameter(spec) {
 }
 function setPackage(pkg) {
   activePackage = pkg; slots = []; parameters = [];
+  refreshHealth(pkg);
   $("package-select").value = pkg?.package_dir || "";
   $("flow-name").textContent = pkg?.name || "工作流不可用";
   $("flow-version").textContent = pkg ? "v" + pkg.version : "";
@@ -354,13 +393,34 @@ $("package-select").onchange = () => {
 $("run-history-select").onchange = handle(async e => {
   resetView(e.target.value); if (runId) await observe(runId,true);
 });
-$("btn-refresh-runs").onclick = handle(historyList);
+$("btn-refresh-runs").onclick = handle(() => Promise.all([historyList(),refreshHealth(activePackage)]));
+async function askCopilot(message) {
+  if (chatPending || !message.trim()) return;
+  const messages = $("copilot-messages");
+  const buttons = ["btn-copilot-guide","btn-copilot-explain","btn-copilot-send"].map($);
+  const context = {package_id:activePackage?.package_id,run_id:runId || undefined};
+  chatPending = true; buttons.forEach(b => b.disabled = true);
+  messages.append(el("p","你 · " + message));
+  try {
+    const data = await request("/copilot/chat","POST",{message,context});
+    messages.append(el("p",["助手 · " + data.reply,...data.suggested_actions].join("\n")));
+    if (data.tool_trace.some(t => t.name === "trigger_deployed_workflow")) await historyList();
+  } catch (err) { messages.append(el("p","请求失败 · " + err.message)); }
+  finally {
+    chatPending = false; buttons.forEach(b => b.disabled = false); messages.scrollTop = messages.scrollHeight;
+  }
+}
+$("copilot-form").onsubmit = handle(async e => {
+  e.preventDefault(); const field = $("copilot-input"), message = field.value; field.value = ""; await askCopilot(message);
+});
+$("btn-copilot-guide").onclick = handle(() => askCopilot("填参引导"));
+$("btn-copilot-explain").onclick = handle(() => askCopilot("解释当前异常行"));
 handle(async () => {
   const [data,health,uploads] = await Promise.all([
     request("/packages"),fetch("/health").then(r => r.json()),request("/uploads"),historyList()
   ]);
   recentUploads = uploads;
-  $("mode").textContent = "Lite · " + health.sandbox_mode;
+  $("mode").textContent = health.sandbox_mode;
   catalog = data.packages;
   $("package-select").replaceChildren(...catalog.map(p => option(p.name + " · v" + p.version,p.package_dir)));
   setPackage(catalog[0]); renderReviews([]);

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from lilies.model_host import ModelUnavailableError
 from lilies.runner import ConservationAssertionError, RunRequest, WorkflowInputError, WorkflowRunner
 from lilies.sandbox import SandboxConfig, SandboxMode
 
@@ -62,8 +63,8 @@ def save_manifest(package, document):
     (package / "manifest.json").write_text(json.dumps(document), encoding="utf-8")
 
 
-def disabled_node():
-    return dict(id="disabled", type="llm_step", depends_on=["form"],
+def unbound_node():
+    return dict(id="unbound", type="llm_step", depends_on=["form"],
                 config=dict(prompt_template="", output_schema={}, model_slot="asset"))
 
 
@@ -338,14 +339,14 @@ def test_derived_total_requires_independent_input_measurement(setup_run, fields,
         runner.run(RunRequest(package_dir=package, inputs=inputs))
 
 
-def test_disabled_llm_step(setup_run):
+def test_unbound_llm_step(setup_run):
     runner, package, doc = setup_run
-    doc["nodes"] = [doc["nodes"][-1], disabled_node()]
+    doc["nodes"] = [doc["nodes"][-1], unbound_node()]
     save_manifest(package, doc)
-    with pytest.raises(NotImplementedError, match="Node type 'llm_step' is not enabled in Milestone 2"):
-        runner.run(RunRequest(package_dir=package, run_id="disabled", inputs={"table": [{"v": 1, "n": "ok"}]}))
-    assert runner.db.get_run("disabled")["status"] == "failed"
-    assert runner.db.get_step_events("disabled")[-1]["node_id"] == "disabled"
+    with pytest.raises(ModelUnavailableError, match="unbound model_slot"):
+        runner.run(RunRequest(package_dir=package, run_id="unbound", inputs={"table": [{"v": 1, "n": "ok"}]}))
+    assert runner.db.get_run("unbound")["status"] == "failed"
+    assert runner.db.get_step_events("unbound")[-1]["node_id"] == "unbound"
 
 
 def test_output_isolation_and_repeat_run_id(setup_run, tmp_path):

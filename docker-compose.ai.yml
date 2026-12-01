@@ -1,0 +1,36 @@
+services:
+  lilies-appliance:
+    extends:
+      file: docker-compose.lite.yml
+      service: lilies-appliance
+    environment:
+      LILIES_MODEL_ALLOWED_ENDPOINTS: http://lilies-model-host:8000
+      LILIES_MODEL_BLOB_DIR: /models/blobs/sha256
+      LILIES_VLLM_ADAPTER_DIR: ${LILIES_HOST_ROOT:-/srv/lilies}/data/models/adapters
+      LILIES_VLLM_BASE_MODEL_PATH: /models/base
+      LILIES_COPILOT_MODEL: ${LILIES_COPILOT_MODEL:-}
+    depends_on:
+      - lilies-model-host
+  lilies-model-host:
+    image: vllm/vllm-openai:v0.12.0
+    gpus: all
+    environment:
+      HF_HUB_OFFLINE: "1"
+      VLLM_PLUGINS: lora_filesystem_resolver
+      VLLM_LORA_RESOLVER_CACHE_DIR: /models/adapters
+      VLLM_ALLOW_RUNTIME_LORA_UPDATING: "True"
+    command: ["--model", "/models/base", "--served-model-name", "${LILIES_SERVED_MODEL_NAME:-base}", "--enable-lora"]
+    volumes:
+      - type: bind
+        source: ./data/blobs/sha256
+        target: /models/blobs/sha256
+        read_only: true
+      # Supply the base configuration, tokenizer and named CAS weight files offline.
+      - type: bind
+        source: ./data/models/base
+        target: /models/base
+        read_only: true
+      - type: bind
+        source: ./data/models/adapters
+        target: /models/adapters
+        read_only: true

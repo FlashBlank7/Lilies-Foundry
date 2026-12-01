@@ -40,7 +40,29 @@ CREATE TABLE IF NOT EXISTS runs (
 """
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS registered_models (
+    model_id TEXT PRIMARY KEY NOT NULL,
+    provider_kind TEXT NOT NULL CHECK(provider_kind IN ('openai_compatible','vllm','llama_cpp','mock')),
+    endpoint_url TEXT,
+    served_model_name TEXT NOT NULL,
+    auth_secret_ref TEXT,
+    base_blob_sha256 TEXT CHECK(length(base_blob_sha256)=64 AND base_blob_sha256 NOT GLOB '*[^0-9a-f]*'),
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS registered_adapters (
+    adapter_id TEXT PRIMARY KEY NOT NULL,
+    slot_name TEXT NOT NULL UNIQUE,
+    base_model_id TEXT NOT NULL REFERENCES registered_models(model_id) ON DELETE CASCADE,
+    blob_sha256 TEXT NOT NULL CHECK(length(blob_sha256)=64 AND blob_sha256 NOT GLOB '*[^0-9a-f]*'),
+    expected_contract_hash TEXT NOT NULL CHECK(length(expected_contract_hash)=64 AND expected_contract_hash NOT GLOB '*[^0-9a-f]*'),
+    adapter_metadata_json TEXT,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS registered_packages (package_dir TEXT PRIMARY KEY NOT NULL);
+CREATE TABLE IF NOT EXISTS copilot_policy (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    copilot_allowed_tools_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS connector_bindings (
     slot_name TEXT PRIMARY KEY NOT NULL,
     base_url TEXT NOT NULL,
@@ -231,6 +253,10 @@ class Database:
             for statement in _SCHEMA.strip().split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            model_columns = {row["name"] for row in conn.execute("PRAGMA table_info(registered_models)")}
+            if "mock_responses_json" not in model_columns:
+                conn.execute("ALTER TABLE registered_models ADD COLUMN mock_responses_json TEXT "
+                             "CHECK(mock_responses_json IS NULL OR provider_kind='mock')")
             review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(quarantine_rows)")}
             if "source_row_index" not in review_columns:
                 conn.execute("ALTER TABLE quarantine_rows ADD COLUMN source_row_index INTEGER NOT NULL DEFAULT 0 "
@@ -364,13 +390,18 @@ class Database:
             conn.execute("INSERT INTO node_checkpoints VALUES (?,?,?,?,?,?,?)",
                          (run_id, node_id, node_type, _json(output), _json(context), _json(metrics), now))
             self._insert_rows(conn, run_id, node_id, quarantine, now)
+            if "contract_warning" in metrics:
+                stored = conn.execute("SELECT summary_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                summary = json.loads(stored[0]) if stored[0] else {}
+                summary.setdefault("contract_warnings", {})[node_id] = metrics["contract_warning"]
+                conn.execute("UPDATE runs SET summary_json=? WHERE run_id=?", (_json(summary), run_id))
             conn.executemany("INSERT INTO artifacts(run_id,name,kind,file_path,sha256,size_bytes,created_at) "
                              "VALUES (?,?,?,?,?,?,?)", [(run_id, *artifact, now) for artifact in artifacts])
             return conn.execute(
                 "INSERT INTO step_events(run_id,node_id,node_type,status,rows_in,rows_out,rows_quarantined,"
-                "duration_ms,timestamp) VALUES (?,?,?,'completed',?,?,?,?,?)",
+                "duration_ms,timestamp,message) VALUES (?,?,?,'completed',?,?,?,?,?,?)",
                 (run_id, node_id, node_type, metrics["rows_in"], metrics["rows_out"], metrics["rows_quarantined"],
-                 metrics["duration_ms"], now),
+                 metrics["duration_ms"], now, metrics.get("contract_warning")),
             ).lastrowid
 
     def get_operations(self, run_id: str) -> list[dict[str, Any]]:

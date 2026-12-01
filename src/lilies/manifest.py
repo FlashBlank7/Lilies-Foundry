@@ -12,7 +12,9 @@ from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator, model_validator
 
-from .cas import validate_sha256
+import jsonschema
+
+from .cas import canonical_contract_hash, validate_sha256
 
 
 class _ManifestModel(BaseModel):
@@ -225,7 +227,26 @@ class GateStepConfig(_ManifestModel):
 class LlmStepConfig(_ManifestModel):
     prompt_template: str
     output_schema: dict[str, Any]
-    model_slot: str
+    model_slot: _NonEmptyString
+    context_policy: dict[str, JsonValue] = Field(default_factory=lambda: {
+        "id": "single_turn_json", "template_version": 1, "params": {},
+    })
+    source_step: Optional[_NonEmptyString] = None
+    records_key: _NonEmptyString = "records"
+    output_field: Optional[_NonEmptyString] = None
+    quarantine_on_error: bool = True
+    enforce_contract_hash: bool = False
+
+    @model_validator(mode="after")
+    def validate_contract(self) -> LlmStepConfig:
+        canonical_contract_hash(self.context_policy, [], self.output_schema)
+        try:
+            jsonschema.validators.validator_for(self.output_schema).check_schema(self.output_schema)
+        except jsonschema.SchemaError:
+            raise ValueError("invalid llm_step output schema") from None
+        if self.output_field is not None and self.source_step is None:
+            raise ValueError("output_field requires source_step")
+        return self
 
     @field_validator("prompt_template")
     @classmethod
@@ -411,8 +432,8 @@ class WorkflowManifest(_ManifestModel):
         if len(connectors) != len(self.connector_slots):
             raise ValueError("duplicate connector slot")
         for node in self.nodes:
-            if node.type == NodeType.http_step:
-                if node.config["connector_slot"] not in connectors:
+            if node.type in (NodeType.http_step, NodeType.llm_step):
+                if node.type == NodeType.http_step and node.config["connector_slot"] not in connectors:
                     raise ValueError("unknown connector slot")
                 source = node.config["source_step"]
                 if source is not None and source not in node.depends_on:

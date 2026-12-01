@@ -10,16 +10,17 @@ FORBIDDEN_TERMS = (
     b"candidate_allocation", b"interval_trends", b"rolling_forecast", b"answer_comparison",
     b"replenishment", b"catboost", b"shuaijian", b"procurement", b"purchase_order", b"shipment",
     b"t-smoke", b"t_smoke", b"g3-fiber", b"g3_fiber", b"erp", b"kpi", b"sales", b"forecast_models", b"acceptance_pm",
+    b"legal", b"statute", b"contract_review", b"civil_code",
 )
-LATER_MODULE = re.compile(r"foundry|copilot|model[_-]host|distill", re.I)
-LATER_SYMBOLS = (b"operator_copilot", b"foundry", b"model_host")
+LATER_MODULE = re.compile(r"foundry|distill", re.I)
+LATER_SYMBOLS = (b"foundry", b"distill")
 
 
 def appliance_files():
     for directory in (ROOT / "src/lilies", ROOT / "docker"):
         assert directory.is_dir()
         yield from (p for p in sorted(directory.rglob("*")) if p.is_file() and "__pycache__" not in p.parts)
-    yield ROOT / "docker-compose.lite.yml"
+    yield from sorted(ROOT.glob("docker-compose.*.yml"))
 
 
 def test_no_business_terms_in_core_or_docker():
@@ -36,6 +37,7 @@ def test_no_business_terms_in_core_or_docker():
 
 def test_no_later_milestone_modules():
     assert (ROOT / "docker-compose.lite.yml").is_file()
+    assert (ROOT / "docker-compose.ai.yml").is_file()
     violations = [path.name for path in ROOT.iterdir() if LATER_MODULE.search(path.name)]
     for path in appliance_files():
         relative = path.relative_to(ROOT).as_posix()

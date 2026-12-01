@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Optional
+from urllib.parse import unquote
 
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -147,22 +148,69 @@ class BlobStore:
         return records
 
 
-def _normalize_json_schema(value: Any) -> Any:
+_Pointer = tuple[str, ...]
+
+
+def _public_schema(value: Any, refs: set[tuple[_Pointer, _Pointer]],
+                   path: _Pointer = (), resource: _Pointer = ()) -> Any:
     if isinstance(value, dict):
         public = {}
+        if isinstance(value.get("$id"), str) and value["$id"].split("#", 1)[0]:
+            resource = path
         for key, item in value.items():
+            if key == "$ref" and isinstance(item, str) and item.startswith("#/"):
+                pointer = tuple(token.replace("~1", "/").replace("~0", "~")
+                                for token in unquote(item[2:]).split("/"))
+                refs.add((resource, resource + pointer))
             if key not in _PUBLIC_KEYWORDS and not key.startswith("$"):
                 continue
             if key in _SUBSCHEMA_MAPS and isinstance(item, dict):
-                public[key] = {name: _normalize_json_schema(schema) for name, schema in item.items()}
+                public[key] = {name: _public_schema(schema, refs, (*path, key, name), resource)
+                               for name, schema in item.items()}
             elif key in _LITERAL_KEYWORDS:
                 public[key] = item
             else:
-                public[key] = _normalize_json_schema(item)
+                public[key] = _public_schema(item, refs, (*path, key), resource)
         return public
     if isinstance(value, (list, tuple)):
-        return [_normalize_json_schema(item) for item in value]
+        return [_public_schema(item, refs, (*path, str(i)), resource) for i, item in enumerate(value)]
     return value
+
+
+def _normalize_json_schema(value: dict) -> dict:
+    pending: set[tuple[_Pointer, _Pointer]] = set()
+    public = _public_schema(value, pending)
+    targets = {}
+    while pending:
+        resource, path = pending.pop()
+        if path in targets:
+            continue
+        target = value
+        for key in path:
+            if isinstance(target, list) and re.fullmatch(r"0|[1-9][0-9]*", key) and int(key) < len(target):
+                target = target[int(key)]
+            elif isinstance(target, dict) and key in target:
+                target = target[key]
+            else:
+                raise ValueError("unresolved local schema reference")
+        if not isinstance(target, (dict, bool)):
+            raise ValueError("local schema reference must target a schema")
+        targets[path] = _public_schema(target, pending, path, resource)
+
+    # Restore just the referenced paths, including array positions. Parents go first
+    # so a reference into a custom namespace inside another target survives as well.
+    for path in sorted(targets, key=len):
+        original, dest = value, public
+        for depth, key in enumerate(path, 1):
+            if isinstance(original, list):
+                key = int(key)
+                if len(dest) <= key:
+                    dest.extend([None] * (key + 1 - len(dest)))
+            original = original[key]
+            if (isinstance(dest, list) and dest[key] is None) or (isinstance(dest, dict) and key not in dest):
+                dest[key] = targets[path] if depth == len(path) else ([] if isinstance(original, list) else {})
+            dest = dest[key]
+    return public
 
 
 def canonical_contract_hash(context_policy: dict, tool_contracts: list[dict], output_schema: dict) -> str:

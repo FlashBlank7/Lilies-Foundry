@@ -1,0 +1,89 @@
+{
+  "schema_version": "1.0",
+  "package_id": "g4-legal",
+  "version": "1.0.0",
+  "name": "合同条款审查",
+  "description": "逐条依据检索到的民法典条文审查合同，将证据不足、引证异常和无效输入交由人工复核。",
+  "nodes": [
+    {
+      "id": "intake",
+      "type": "input_form",
+      "title": "导入合同条款",
+      "config": {
+        "inputs": [
+          {"key": "clauses", "kind": "json", "description": "含条款文本和逐条检索法条的 JSON 数组"}
+        ],
+        "column_mappings": [
+          {
+            "table_key": "clauses",
+            "allow_extra_columns": false,
+            "columns": [
+              {"canonical_name": "clause_id", "label": "条款编号", "aliases": ["条款编号"]},
+              {"canonical_name": "contract_type", "label": "合同类型", "aliases": ["合同类型"]},
+              {"canonical_name": "clause_text", "label": "条款正文", "aliases": ["条款正文"]},
+              {"canonical_name": "statutes", "label": "检索法条", "aliases": ["检索法条"]}
+            ]
+          }
+        ],
+        "parameters": [
+          {"name": "strict_citation_check", "label": "核对引证原文及条号唯一性", "param_type": "bool", "default": true}
+        ]
+      }
+    },
+    {
+      "id": "llm_review",
+      "type": "llm_step",
+      "title": "逐条审查",
+      "depends_on": ["intake"],
+      "config": {
+        "prompt_template": "prompts/clause_review.txt",
+        "model_slot": "clause_reviewer",
+        "source_step": "intake",
+        "records_key": "clauses",
+        "output_field": "review",
+        "context_policy": {"id": "clause_statute_grounded_v1", "template_version": 1, "params": {"max_statutes": 5}},
+        "output_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "risk_level", "article_ids", "reason", "revision_suggestion"],
+          "properties": {
+            "status": {"enum": ["risk_found", "no_risk_found", "insufficient_context"]},
+            "risk_level": {"enum": ["high", "medium", "low", null]},
+            "article_ids": {
+              "type": "array",
+              "maxItems": 5,
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            },
+            "reason": {"type": "string", "minLength": 1},
+            "revision_suggestion": {"type": ["string", "null"], "minLength": 1}
+          }
+        }
+      }
+    },
+    {
+      "id": "postcheck_citations",
+      "type": "python_step",
+      "title": "核对引证并生成报告",
+      "depends_on": ["llm_review"],
+      "config": {
+        "script": "steps/postcheck_citations.py",
+        "output_keys": ["records", "report_path"]
+      }
+    },
+    {
+      "id": "review_gate",
+      "type": "gate_step",
+      "title": "分流人工复核",
+      "depends_on": ["postcheck_citations"],
+      "config": {
+        "source_step": "postcheck_citations",
+        "editable_columns": ["clause_text", "statutes"],
+        "conservation_rules": [{"kind": "row_count"}]
+      }
+    }
+  ],
+  "output_artifacts": [
+    {"name": "legal_review_report", "kind": "json", "path_key": "report_path", "description": "逐条审查结果、人工复核原因及行数汇总"}
+  ]
+}

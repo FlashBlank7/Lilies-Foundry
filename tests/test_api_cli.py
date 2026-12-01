@@ -14,7 +14,7 @@ from lilies.api import create_app
 from lilies.cli import main
 from lilies.db import Database
 from lilies.sandbox import SandboxConfig, SandboxMode
-from test_runner import ASSET, disabled_node, make_package, save_manifest
+from test_runner import ASSET, unbound_node, make_package, save_manifest
 
 
 def asgi(app, method, path, body=None):
@@ -133,15 +133,15 @@ def test_asgi_end_to_end_and_validation(workspace):
     assert asgi(app, "GET", prefix + "/blobs/" + digest)[0] == 409
 
 
-def test_asgi_disabled_node_returns_501(workspace):
+def test_asgi_unbound_node_returns_503(workspace):
     package, doc, data_dir, _ = workspace
-    doc["nodes"] = [doc["nodes"][-1], disabled_node()]
+    doc["nodes"] = [doc["nodes"][-1], unbound_node()]
     save_manifest(package, doc)
     app = create_app(data_dir)
     status, error = asgi(app, "POST", "/api/v1/runs",
                          dict(package_dir=str(package), inputs={"table": [{"v": 1, "n": "ok"}]}))
     detail = error["detail"]
-    assert status == 501 and "llm_step" in detail["error"]
+    assert status == 503 and "unbound model_slot" in detail["error"]
     record, = Database(data_dir / "lilies.db").list_runs()
     assert record["status"] == "failed" and record["error_message"] == detail["error"]
     assert asgi(app, "GET", "/api/v1/runs") == (200, {"runs": [record]})

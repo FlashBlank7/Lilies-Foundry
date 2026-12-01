@@ -18,6 +18,17 @@
   box-sizing:border-box
 }
 
+.mast {flex-wrap:wrap}
+#copilot-panel {max-width:none;color:var(--text)}
+#copilot-panel>summary {font-weight:650;display:list-item;list-style-position:inside}
+#copilot-form,#copilot-messages {padding:12px 20px}
+#copilot-form .actions {padding:10px 0 0;gap:8px;flex-wrap:wrap}
+#copilot-messages {max-height:22rem;overflow:auto}
+#copilot-messages p {white-space:pre-wrap;overflow-wrap:anywhere;margin:.5rem 0}
+[data-health=green] {color:var(--accent)}
+[data-health=amber] {color:var(--amber)}
+[data-health=red] {color:#ffa89a}
+
 [hidden] {
   display:none!important
 }
@@ -293,11 +304,11 @@ small {
   margin-top:5px
 }
 
-.node[data-node-status=running] .pill,.node[data-node-status=completed] .pill {
+.node[data-node-status=running] .pill:not(.contract-light),.node[data-node-status=completed] .pill:not(.contract-light) {
   color:var(--accent)
 }
 
-.node[data-node-status=failed] .pill {
+.node[data-node-status=failed] .pill:not(.contract-light) {
   color:#ff9d91
 }
 

@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
 
 from .environment import ConnectorBinding
+from .copilot import ChatContext, ChatRequest, copilot_health
+from .manifest import load_package
+from .model_host import AdapterRegistration, ModelRegistration
 from .runner import RunRequest, WorkflowRunner, package_summary
 from .sandbox import SandboxConfig, SandboxMode
 
@@ -33,6 +37,26 @@ def _parser() -> argparse.ArgumentParser:
     blob.add_parser("verify").add_argument("sha256")
     pkg = commands.add_parser("pkg").add_subparsers(dest="operation", required=True)
     pkg.add_parser("validate").add_argument("package_dir", type=Path)
+    models = commands.add_parser("model").add_subparsers(dest="operation", required=True)
+    register = models.add_parser("register")
+    register.add_argument("--model-id", required=True)
+    register.add_argument("--provider-kind", required=True, choices=["openai_compatible", "vllm", "llama_cpp", "mock"])
+    register.add_argument("--served-model-name", required=True)
+    register.add_argument("--endpoint-url")
+    register.add_argument("--auth-secret-ref")
+    register.add_argument("--base-blob-sha256")
+    adapter = models.add_parser("bind-adapter")
+    for key in ("adapter-id", "slot-name", "base-model-id", "blob-sha256", "expected-contract-hash"):
+        adapter.add_argument("--" + key, required=True)
+    adapter.add_argument("--adapter-metadata", type=_json_object)
+    contracts = commands.add_parser("contract").add_subparsers(dest="operation", required=True)
+    contracts.add_parser("check").add_argument("package_dir", type=Path)
+    chat = commands.add_parser("copilot").add_subparsers(dest="operation", required=True).add_parser("ask")
+    chat.add_argument("message")
+    chat.add_argument("--model-id")
+    chat.add_argument("--package-id")
+    chat.add_argument("--run-id")
+    chat.add_argument("--packages-dir", type=Path, default=Path(os.getenv("LILIES_PACKAGES_DIR", "examples")))
     run = commands.add_parser("run")
     run.add_argument("package_dir", type=Path)
     run.add_argument("--inputs", required=True)
@@ -64,7 +88,23 @@ def _parser() -> argparse.ArgumentParser:
 def _execute(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "pkg":
         return package_summary(args.package_dir)
-    runner = WorkflowRunner.from_data_dir(args.data_dir, SandboxConfig(mode=SandboxMode(args.sandbox_mode)))
+    config = SandboxConfig(mode=SandboxMode(args.sandbox_mode))
+    if args.command == "copilot":
+        from .api import create_app
+        copilot = create_app(args.data_dir, config, packages_dir=args.packages_dir).state.copilot
+        return copilot.chat(ChatRequest(message=args.message, model_id=args.model_id,
+                                        context=ChatContext(package_id=args.package_id, run_id=args.run_id)))
+    runner = WorkflowRunner.from_data_dir(args.data_dir, config)
+    if args.command == "model":
+        if args.operation == "register":
+            model = ModelRegistration(**{k: getattr(args, k) for k in ModelRegistration.model_fields})
+            return runner.model_registry.register_model(model).model_dump()
+        adapter = AdapterRegistration(**{k: getattr(args, k) for k in AdapterRegistration.model_fields})
+        return runner.model_registry.bind_adapter(adapter).model_dump()
+    if args.command == "contract":
+        package = load_package(args.package_dir)
+        health = copilot_health(runner.model_registry)
+        return dict(package_id=package.manifest.package_id, nodes=runner.contract_health(package), copilot=health.model_dump())
     if args.command == "resume":
         return runner.resume(args.run_id).model_dump(mode="json")
     if args.command == "env":
