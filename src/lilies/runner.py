@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as time_of_day
 from decimal import MAX_PREC, Context, Decimal, InvalidOperation, localcontext
@@ -61,6 +61,7 @@ class RunPayload(BaseModel):
     package_dir: Path = Field(strict=False)
     inputs: dict[str, Any]
     column_mappings: dict[str, dict[str, str]] = Field(default_factory=dict)
+    sheet_selections: dict[str, str] = Field(default_factory=dict)
     params: dict[str, JsonValue] = Field(default_factory=dict)
     output_dir: Optional[Path] = Field(default=None, strict=False)
 
@@ -81,6 +82,9 @@ class RunResult(BaseModel):
 
 
 Record = dict[str, Any]
+_SOURCE_INDEX_FIELDS = ("_lilies_source_row_index", "source_row_index", "_source_row_index")
+# The existing SQLite schema only accepts non-negative source indices.
+_STORED_UNMAPPED_SOURCE_INDEX = (1 << 63) - 1
 # Gate addition and multiplication must retain all digits, even beyond the default precision of 28.
 _SUM_CONTEXT = Context(prec=MAX_PREC)
 
@@ -120,19 +124,83 @@ def _table_headers(values: Sequence[Any]) -> list[str]:
     return headers
 
 
-def _table(rows: Iterator[Sequence[Any]]) -> tuple[list[Record], set[str]]:
-    headers = _table_headers(next(rows, ()))
-    records = []
-    for index, values in enumerate(rows, start=2):
-        if not values:
-            continue
+def _sheet_headers(values: Sequence[Any]) -> list[str]:
+    names = list(values)
+    taken = {value.lstrip("\ufeff") for value in names if isinstance(value, str) and value.strip()}
+    if not taken and all(value is None or isinstance(value, str) for value in names):
+        return []
+    for i, value in enumerate(names):
+        if value is None or isinstance(value, str) and not value.strip():
+            name = f"_unnamed_col_{i + 1}"
+            while name in taken:
+                name += "_"
+            names[i] = name
+            taken.add(name)
+    return _table_headers(names)
+
+
+@contextmanager
+def _workbook(path: Path):
+    from openpyxl import load_workbook
+    from openpyxl.utils.exceptions import InvalidFileException
+    try:
+        book = load_workbook(path, read_only=True, data_only=True)
+        try:
+            yield book
+        finally:
+            book.close()
+    except (BadZipFile, InvalidFileException, ParseError, IndexError, KeyError) as exc:
+        raise WorkflowInputError(f"invalid workbook: {exc}") from exc
+
+
+def _worksheet(book, name: Optional[str]):
+    sheets = book.worksheets
+    if name is None and sheets:
+        return sheets[0]
+    for sheet in sheets:
+        if sheet.title == name:
+            return sheet
+    raise WorkflowInputError(f"worksheet not found: {name!r}")
+
+
+def _populated_width(values: Sequence[Any]) -> int:
+    return next((i for i in range(len(values), 0, -1)
+                 if values[i - 1] is not None and not (isinstance(values[i - 1], str)
+                                                       and not values[i - 1].strip())), 0)
+
+
+def _sheet_rows(sheet):
+    # Workbook dimensions can omit data columns or include formatting-only columns.
+    sheet.reset_dimensions()
+    width = max((next((i for i in range(len(row), 0, -1) if row[i - 1] is not None), 0)
+                 for row in sheet.values), default=0)
+    if not width:
+        return [], iter(())
+    rows = iter(sheet.values)
+    first = next(rows, ())[:width]
+    headers = _sheet_headers(first + (None,) * (width - len(first)))
+    numbered = enumerate(rows, start=2)
+    if not headers:
+        headers = [f"_unnamed_col_{i + 1}" for i in range(width)]
+        numbered = ((i, row) for i, row in numbered if _populated_width(row))
+    return headers, ((i, row[:width] + (None,) * max(0, width - len(row)))
+                     for i, row in numbered)
+
+
+def _sheet_data(sheet, limit: Optional[int] = None) -> tuple[list[Record], list[str], int]:
+    headers, rows = _sheet_rows(sheet)
+    sample = []
+    count = 0
+    for _, values in rows:
         if len(values) > len(headers):
-            raise WorkflowInputError(f"row {index} has more cells than headers")
-        records.append({key: _clean(value) for key, value in zip(headers, values)})
-    return records, set(headers)
+            raise WorkflowInputError("worksheet row has more cells than headers")
+        if limit is None or count < limit:
+            sample.append({key: _clean(cell) for key, cell in zip(headers, values)})
+        count += 1
+    return sample, headers, count
 
 
-def _read_csv(path: Path) -> tuple[list[Record], set[str], dict[int, Record]]:
+def _read_csv(path: Path) -> tuple[list[Record], list[str], dict[int, Record]]:
     records = []
     malformed = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
@@ -150,25 +218,17 @@ def _read_csv(path: Path) -> tuple[list[Record], set[str], dict[int, Record]]:
             else:
                 # Absent trailing cells use mapping defaults. Explicit empty cells stay null.
                 records.append({key: _clean(cell) for key, cell in row.items() if cell is not None})
-    return records, set(headers), malformed
+    return records, headers, malformed
 
 
-def _read_records(kind: str, value: Any) -> tuple[list[Record], set[str], dict[int, Record]]:
+def _read_records(kind: str, value: Any, sheet_name: Optional[str] = None) -> tuple[list[Record], list[str], dict[int, Record]]:
     if isinstance(value, Path):
         if kind == "csv":
             return _read_csv(value)
         if kind == "xlsx":
-            from openpyxl import load_workbook
-            from openpyxl.utils.exceptions import InvalidFileException
-            try:
-                book = load_workbook(value, read_only=True, data_only=True)
-                try:
-                    records, headers = _table(iter(book.worksheets[0].values))
-                    return records, headers, {}
-                finally:
-                    book.close()
-            except (BadZipFile, InvalidFileException, ParseError, IndexError, KeyError) as exc:
-                raise WorkflowInputError(f"invalid workbook: {exc}") from exc
+            with _workbook(value) as book:
+                records, headers, _ = _sheet_data(_worksheet(book, sheet_name))
+                return records, headers, {}
         with value.open(encoding="utf-8-sig", newline="") as stream:
             value = json.load(stream)
     if isinstance(value, dict):
@@ -178,7 +238,28 @@ def _read_records(kind: str, value: Any) -> tuple[list[Record], set[str], dict[i
     if any(not isinstance(key, str) for row in value for key in row):
         raise WorkflowInputError("record keys must be strings")
     records = [{key: _clean(cell) for key, cell in row.items()} for row in value]
-    return records, {key for row in records for key in row}, {}
+    return records, list(dict.fromkeys(key for row in records for key in row)), {}
+
+
+def inspect_input(path: Path, sheet: Optional[str] = None, *, inventory: bool = False) -> Record:
+    kind = path.suffix[1:].lower()
+    sheets = []
+    if kind == "xlsx":
+        with _workbook(path) as book:
+            selected = _worksheet(book, sheet)
+            for item in book.worksheets if inventory else [selected]:
+                rows, names, total = _sheet_data(item, 8 if item == selected else 0)
+                sheets.append(dict(name=item.title, headers=names, row_count=total))
+                if item == selected:
+                    sample, headers, count = rows, names, total
+            sheet = selected.title
+    else:
+        if sheet is not None:
+            raise WorkflowInputError("sheet selection requires a workbook")
+        records, headers, malformed = _read_records(kind, path)
+        count = len(records)
+        sample = [malformed.get(i, row) for i, row in enumerate(records[:8])]
+    return dict(kind=kind, sheets=sheets, selected_sheet=sheet, headers=headers, row_count=count, preview=sample)
 
 
 def _cell(column: ColumnSpec, value: Any) -> Any:
@@ -233,6 +314,73 @@ def _map_records(records: list[Record], headers: set[str], schema: ColumnMapping
             result[col.canonical_name] = _cell(col, value)
         mapped.append(result)
     return mapped, names | extras
+
+
+def _edited_file(source: Path, staging: Path, slot, sheet: Optional[str], schema, overrides: dict,
+                 edits: dict[str, Record]) -> Path:
+    """Keep the mounted source file consistent with the reviewed canonical table."""
+    directory = _output_directory(staging / ("review-" + hashlib.sha256(slot.key.encode()).hexdigest()))
+    directory.mkdir(exist_ok=True)
+    target = _output_directory(directory / source.name)
+
+    def source_columns(headers):
+        columns = {canonical: raw for raw, canonical in overrides.items()}
+        for column in schema.columns if schema else ():
+            choices = (column.canonical_name, *column.aliases)
+            columns.setdefault(column.canonical_name, next((k for k in choices if k in headers and k not in overrides),
+                                                          column.canonical_name))
+        return columns
+
+    if slot.kind == "xlsx":
+        from openpyxl import load_workbook
+        # Use the same cached cell values as intake to locate the physical rows,
+        # then edit a formula-preserving copy of the workbook.
+        with _workbook(source) as frozen:
+            headers, rows = _sheet_rows(_worksheet(frozen, sheet))
+            positions = {str(index): number for index, (number, _) in enumerate(rows) if str(index) in edits}
+        book = load_workbook(source)
+        try:
+            tab = _worksheet(book, sheet)
+            columns = source_columns(headers)
+            for index, values in edits.items():
+                for key, value in values.items():
+                    raw = columns.get(key, key)
+                    if raw not in headers:
+                        headers.append(raw)
+                        tab.cell(1, len(headers)).value = raw
+                    cell = tab.cell(positions[index], headers.index(raw) + 1)
+                    cell.value = value
+                    if isinstance(value, str):
+                        cell.data_type = "s"
+            book.save(target)
+        finally:
+            book.close()
+    elif slot.kind == "csv":
+        with source.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream)
+            headers = next(reader)
+            rows = [row for row in reader if row]
+        columns = source_columns(headers)
+        for index, values in edits.items():
+            row = rows[int(index)]
+            for key, value in values.items():
+                raw = columns.get(key, key)
+                if raw not in headers:
+                    headers.append(raw)
+                pos = headers.index(raw)
+                row.extend([""] * (pos + 1 - len(row)))
+                row[pos] = value
+        with target.open("w", encoding="utf-8-sig", newline="") as stream:
+            csv.writer(stream).writerows([headers, *rows])
+    else:
+        content = json.loads(source.read_text(encoding="utf-8-sig"))
+        rows = content if isinstance(content, list) else (
+            content["records"] if set(content) == {"records"} and isinstance(content["records"], list) else [content])
+        columns = source_columns({key for row in rows for key in row})
+        for index, values in edits.items():
+            rows[int(index)].update({columns.get(k, k): v for k, v in values.items()})
+        target.write_text(json.dumps(content, allow_nan=False), encoding="utf-8")
+    return target
 
 
 @dataclass(frozen=True)
@@ -319,11 +467,12 @@ def _frozen_input(source: Path, staging: Path) -> Path:
     return target
 
 
-def _form(config: InputFormConfig, request: RunRequest, baselines: set[tuple[str, ...]], staging: Path) -> _Inputs:
+def _form(config: InputFormConfig, request: RunRequest, baselines: set[tuple[str, ...]], staging: Path,
+          replay: Optional[Record] = None) -> _Inputs:
     data = _Inputs()
     mappings = {mapping.table_key: mapping for mapping in config.column_mappings}
     for slot in config.inputs:
-        value = request.inputs.get(slot.key)
+        value = (replay["tables"] if replay is not None else request.inputs).get(slot.key)
         if value is None:
             if slot.required:
                 raise WorkflowInputError(f"missing required input {slot.key!r}")
@@ -332,12 +481,42 @@ def _form(config: InputFormConfig, request: RunRequest, baselines: set[tuple[str
             value = _frozen_input(Path(value), staging)
             data.files[slot.key] = value
         try:
-            records, headers, malformed = _read_records(slot.kind, value)
+            sheet = request.sheet_selections.get(slot.key) or slot.sheet_name
+            if replay is None:
+                records, names, malformed = _read_records(slot.kind, value, sheet)
+            else:
+                records = [dict(row) for row in value]
+                names = list(dict.fromkeys(key for row in records for key in row))
+                malformed = {}
+            headers = set(names)
             schema = mappings.get(slot.effective_mapping_key)
-            if schema is not None:
+            if replay is not None:
+                # The parent checkpoint already contains canonical columns and defaults.
+                headers.update(replay["baseline_columns"][slot.key])
+                if schema is not None:
+                    headers.update(col.canonical_name for col in schema.columns)
+                changes = replay["edits"].get(slot.key, {})
+                specs = {col.canonical_name: col for col in schema.columns} if schema else {}
+                for index, updates in changes.items():
+                    for key, new_value in updates.items():
+                        records[int(index)][key] = _cell(specs[key], new_value) if key in specs else new_value
+                if slot.key in replay["files"]:
+                    source = _frozen_input(Path(replay["files"][slot.key]), staging)
+                    data.files[slot.key] = _edited_file(
+                        source, staging, slot, sheet, schema, request.column_mappings.get(slot.effective_mapping_key, {}),
+                        changes,
+                    ) if changes else source
+            elif schema is not None:
+                if slot.kind == "xlsx" and not headers and not slot.allow_empty:
+                    missing = [col.canonical_name for col in schema.columns if col.required]
+                    if missing:
+                        raise WorkflowInputError(f"empty worksheet is missing required columns: {missing}")
                 records, headers = _map_records(
                     records, headers, schema, request.column_mappings.get(schema.table_key, {}),
-                    headerless_empty=slot.kind in ("records", "json") and not records,
+                    headerless_empty=not records and not headers and (
+                        slot.kind in ("records", "json") or slot.allow_empty
+                        or slot.kind == "xlsx" and not any(col.required for col in schema.columns)
+                    ),
                 )
             for index, details in malformed.items():
                 records[index].update(details)
@@ -399,25 +578,58 @@ def _sum_field(rows: list[Record], key: str, columns: tuple[str, ...] = (),
     return total
 
 
-def _gate(config: GateStepConfig, source: Record, input_totals: dict[str, _TableTotals]) -> tuple[Record, list[Record]]:
+def _matching_source_index(row: Record, inputs: list[Record]) -> int:
+    match = -1
+    for index, candidate in enumerate(inputs):
+        shared = candidate.keys() & row.keys()
+        if shared and all(type(candidate[key]) is type(row[key]) and candidate[key] == row[key] for key in shared):
+            if match >= 0:
+                return -1
+            match = index
+    return match
+
+
+def _source_index(row: Record, index: int, indices: Sequence[Optional[int]]) -> Optional[int]:
+    origin = indices[index] if indices else None
+    if origin is None:
+        field = next((name for name in _SOURCE_INDEX_FIELDS if name in row), None)
+        if field is None:
+            return None
+        origin = row[field]
+    if type(origin) is not int or origin < 0:
+        raise WorkflowInputError("source_row_index must be a non-negative integer")
+    return origin
+
+
+def _gate(config: GateStepConfig, source: Record, data: _Inputs,
+          source_indices: Sequence[Optional[int]]) -> tuple[Record, list[Record], dict]:
     records = source.get(config.records_key)
     if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
         raise ConservationAssertionError(f"expected a list of records at {config.records_key!r}")
     passed_indices = []
     quarantine = []
+    origins = []
+    # Prefer the named table, otherwise use the first declared, supplied input.
+    key = config.records_key if config.records_key in data.totals else next(iter(data.totals), None)
+    primary = data.totals.get(key)
     for index, row in enumerate(records):
+        origin = _source_index(row, index, source_indices)
         if row.get(config.quarantine_flag_field):
+            if origin is None:
+                origin = _matching_source_index(row, data.tables.get(key, []))
+            if primary is not None and origin >= primary.row_count:
+                raise WorkflowInputError("source_row_index exceeds the primary input size")
             reason = str(row.get(config.quarantine_reason_field) or "").strip() or "unspecified"
-            quarantine.append(dict(row_index=index, reason=reason, raw_row=row, editable_columns=config.editable_columns))
+            quarantine.append(dict(row_index=index, source_row_index=origin, reason=reason, raw_row=row,
+                                   editable_columns=config.editable_columns))
         else:
             passed_indices.append(index)
+        origins.append(None if origin == -1 else origin)
     indices = passed_indices + [entry["row_index"] for entry in quarantine]
     if len(indices) != len(records) or set(indices) != set(range(len(records))):
         raise ConservationAssertionError("gate did not account for every row exactly once")
     passed = [records[i] for i in passed_indices]
     rejected = [entry["raw_row"] for entry in quarantine]
-    # Prefer the named table, otherwise use the first declared, supplied input.
-    primary = input_totals.get(config.records_key, next(iter(input_totals.values()), None))
     for rule in config.conservation_rules:
         if rule.kind == "row_count":
             if primary is None:
@@ -448,7 +660,10 @@ def _gate(config: GateStepConfig, source: Record, input_totals: dict[str, _Table
                 for expected in totals:
                     if abs(actual - expected) > tolerance:
                         raise ConservationAssertionError(f"numeric_sum mismatch for {key!r}: expected {expected}, received {actual}")
-    return dict(records=passed, passed_rows=passed, quarantined_rows=rejected), quarantine
+    passed_origins = [origins[i] for i in passed_indices]
+    return (dict(records=passed, passed_rows=passed, quarantined_rows=rejected), quarantine,
+            dict(records=passed_origins, passed_rows=passed_origins,
+                 quarantined_rows=[origins[row["row_index"]] for row in quarantine]))
 
 
 def _output_directory(path: Path) -> Path:
@@ -491,6 +706,75 @@ def _file_digest(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
+_TRACKED_STEP = '''
+def main(context):
+    """Sandbox entry point. Keep lineage out of business columns and generated reports."""
+    import runpy
+    from collections import Counter
+
+    class Column(str):
+        __slots__ = ("source_index",)
+
+    # A dict copy retains its keys, including after ordinary cell assignments.
+    # String keys serialize normally in business JSON, CSV and spreadsheet writers.
+    original_rows = {}
+
+    def track(row, index):
+        cells = list(row.items())
+        row.clear()
+        for key, value in cells:
+            column = Column(key)
+            column.source_index = index
+            row[column] = value
+        original_rows[id(row)] = (row, index)
+
+    def track_tables(tables):
+        for rows in tables.values():
+            for index, row in enumerate(rows):
+                track(row, index)
+
+    def copied_index(row):
+        indices = {key.source_index for key in row if isinstance(key, Column)}
+        if len(indices) == 1:
+            return indices.pop()
+        return None
+
+    script = context.pop("_lilies_step")
+    track_tables(context["inputs"])
+    for parent in context.pop("_lilies_forms"):
+        track_tables(context["upstream_outputs"][parent]["inputs"])
+    for parent, fields in context.pop("_lilies_origins").items():
+        for field, indices in fields.items():
+            for row, index in zip(context["upstream_outputs"][parent][field], indices):
+                if index is not None and isinstance(row, dict):
+                    track(row, index)
+    output = runpy.run_path(script)["main"](context)
+    if not isinstance(output, dict):
+        raise TypeError("main(context) must return a dict")
+    lineage = {}
+    for field, rows in output.items():
+        if isinstance(rows, list) and rows and all(isinstance(row, dict) for row in rows):
+            copied = [copied_index(row) for row in rows]
+            frequency = Counter(copied)
+            indices = []
+            for row, index in zip(rows, copied):
+                if id(row) in original_rows:
+                    index = original_rows[id(row)][1]
+                elif any(key in ("_lilies_source_row_index", "source_row_index", "_source_row_index")
+                         and not isinstance(key, Column) for key in row):
+                    index = row.get("_lilies_source_row_index", row.get("source_row_index", row.get("_source_row_index")))
+                    if type(index) is not int or index < 0:
+                        raise ValueError("source_row_index must be a non-negative integer")
+                elif frequency[index] > 1:
+                    # Tabular transforms can reuse one row's column names for the whole batch.
+                    index = None
+                indices.append(index)
+            if any(index is not None for index in indices):
+                lineage[field] = indices
+    return {"output": output, "source_indices": lineage}
+'''
+
+
 class WorkflowRunner:
     def __init__(self, blob_store: BlobStore, db: Database, sandbox: SandboxExecutor, runs_root: Path):
         self.blob_store = blob_store
@@ -510,7 +794,7 @@ class WorkflowRunner:
                    SandboxExecutor(config), runs_root)
 
     def _python(self, config: PythonStepConfig, package: LoadedPackage, data: _Inputs,
-                upstream: Record, directory: Path) -> tuple[Record, list]:
+                upstream: Record, directory: Path, staging: Path, contexts: Record) -> tuple[Record, list, dict]:
         directory.mkdir()
         docker = self.sandbox.config.mode == SandboxMode.DOCKER
         if docker and os.name == "posix":
@@ -531,45 +815,142 @@ class WorkflowRunner:
             files[key] = target if docker else str(source.absolute())
         payload = dict(inputs=data.tables, params=data.params, upstream_outputs=upstream,
                        input_paths=files, blobs=blobs, output_dir="/work/output")
-        result = self.sandbox.execute(SandboxRequest(
-            script_path=package.package_dir / config.script, output_dir=directory,
-            read_only_mounts=mounts, payload=payload, timeout_seconds=config.timeout_seconds,
-        ))
+        script = package.package_dir / config.script
+        target = "/mnt/package/step.py"
+        mounts[target] = script
+        payload.update(_lilies_step=target if docker else str(script),
+                       _lilies_forms=[p for p in upstream if "totals" in contexts[p]],
+                       _lilies_origins={p: contexts[p]["source_indices"] for p in upstream if "source_indices" in contexts[p]})
+        with tempfile.TemporaryDirectory(dir=staging) as temporary:
+            adapter = Path(temporary) / script.name
+            adapter.write_text(_TRACKED_STEP, encoding="utf-8")
+            result = self.sandbox.execute(SandboxRequest(
+                script_path=adapter, output_dir=directory, read_only_mounts=mounts, payload=payload,
+                timeout_seconds=config.timeout_seconds,
+            ))
         if result.timed_out:
             raise RuntimeError(f"step timed out after {config.timeout_seconds}s")
         if result.exit_code:
             raise RuntimeError(f"step exited with code {result.exit_code}: {result.stderr}")
-        missing = set(config.output_keys) - result.output.keys()
+        output = result.output["output"]
+        missing = set(config.output_keys) - output.keys()
         if missing:
             raise ValueError(f"missing declared step outputs: {sorted(missing)}")
         artifacts = []
         for spec in package.manifest.output_artifacts:
-            if spec.path_key in result.output:
-                path = _artifact_file(directory, result.output[spec.path_key])
+            if spec.path_key in output:
+                path = _artifact_file(directory, output[spec.path_key])
                 artifacts.append((spec.name, spec.kind, str(path), *_file_digest(path)))
-        return result.output, artifacts
+        return output, artifacts, result.output["source_indices"]
 
     def run(self, request: RunRequest, on_event: Optional[Callable[[Record], None]] = None) -> RunResult:
-        package = load_package(request.package_dir)
+        _, execute = self.prepare_run(request, on_event)
+        return execute()
+
+    def prepare_run(self, request: RunRequest, on_event: Optional[Callable[[Record], None]] = None, *,
+                    parent_run_id: Optional[str] = None, reviews: Optional[dict[int, tuple[str, Record]]] = None,
+                    expected_sha256: Optional[str] = None, replay: Optional[Record] = None,
+                    background: bool = False) -> tuple[str, Callable[[], RunResult]]:
+        package = load_package(request.package_dir, expected_sha256=expected_sha256)
         manifest = package.manifest
         run_id = uuid.uuid4().hex if request.run_id is None else request.run_id
         if (not re.fullmatch(r"[\w-][\w.-]*", run_id) or run_id.endswith(".")
                 or PureWindowsPath(run_id).is_reserved()):
             raise WorkflowInputError("run_id must be a portable directory name")
+        for node in manifest.nodes:
+            if node.type == NodeType.llm_step:
+                error = NotImplementedError("Node type 'llm_step' is not enabled in Milestone 2 or 3")
+                if not background:
+                    self.db.create_run(run_id, manifest.package_id, manifest.version, self.sandbox.config.mode.value,
+                                       status="failed", package_dir=str(package.package_dir),
+                                       preflight_failure=(node.id, node.type, str(error)))
+                    error.run_id = run_id
+                raise error
         bindings = self.environment.bindings(manifest.connector_slots)
         inputs = {key: str(Path(value).absolute()) if isinstance(value, (Path, str)) else _clean(value)
                   for key, value in request.inputs.items()}
         snapshot = dict(inputs=inputs, params=request.params, column_mappings=request.column_mappings,
+                        sheet_selections=request.sheet_selections,
                         output_dir=str((request.output_dir or self.runs_root).absolute()),
                         scopes=self._scopes(bindings), staging_name="inputs-" + uuid.uuid4().hex)
+        if replay is not None:
+            snapshot["replay"] = replay
         for secret in self.environment.secret_values(bindings.values()):
             reject_secret([snapshot, run_id, str(package.package_dir), manifest.model_dump(mode="json")], secret)
         claim_token = uuid.uuid4().hex
         self.db.create_run(run_id, manifest.package_id, manifest.version, self.sandbox.config.mode.value,
                            status="running", manifest_sha256=package.manifest_sha256,
-                           package_dir=str(package.package_dir), request_snapshot=snapshot, claim_token=claim_token)
-        with self.db.worker_lease(run_id, claim_token):
-            return self._attempt(run_id, request, package, bindings, on_event, snapshot["staging_name"], resume=False)
+                           package_dir=str(package.package_dir), request_snapshot=snapshot, claim_token=claim_token,
+                           parent_run_id=parent_run_id, reviews=reviews)
+
+        def execute() -> RunResult:
+            with self.db.worker_lease(run_id, claim_token):
+                return self._attempt(run_id, request, package, bindings, on_event, snapshot["staging_name"],
+                                     resume=False, replay=replay)
+        return run_id, execute
+
+    def prepare_rerun(self, run_id: str, *, background: bool = False) -> tuple[str, Callable[[], RunResult]]:
+        parent = self.db.get_run(run_id)
+        if parent is None:
+            raise KeyError(run_id)
+        snapshot = parent["request_snapshot"]
+        if parent["status"] in ("pending", "running") or not snapshot:
+            raise ResumeConflictError("review requires a finished run with a frozen intake snapshot")
+        package = load_package(Path(parent["package_dir"]), expected_sha256=parent["manifest_sha256"])
+        checkpoints = self.db.checkpoints(run_id)
+        replay, versions = {}, {}
+        origins: dict[str, dict[str, set[str]]] = {}
+        for node in package.manifest.topological_order():
+            tables: dict[str, set[str]] = {}
+            for dep in node.depends_on:
+                for key, forms in origins[dep].items():
+                    tables.setdefault(key, set()).update(forms)
+            if node.type == NodeType.input_form:
+                saved = checkpoints.get(node.id)
+                if saved is None:
+                    raise ResumeConflictError("missing frozen input form")
+                context = saved["context"]
+                replay[node.id] = dict(tables=saved["output"]["inputs"], files=context["files"], edits={},
+                                       baseline_columns={key: sorted({col for cols, _, _ in totals["sums"] for col in cols})
+                                                         for key, totals in context["totals"].items()})
+                for key in saved["output"]["inputs"]:
+                    tables.setdefault(key, set()).add(node.id)
+            origins[node.id] = tables
+        nodes = {n.id: n for n in package.manifest.nodes}
+        for row in self.db.get_quarantine_rows(run_id):
+            if row["status"] != "reviewed":
+                continue
+            gate = nodes[row["node_id"]].config
+            source = origins[gate["source_step"]]
+            key = gate["records_key"] if gate["records_key"] in source else next(iter(source), None)
+            index = row["source_row_index"]
+            if key is not None and index != _STORED_UNMAPPED_SOURCE_INDEX:
+                # Older runs could persist an output position as the source index.
+                context = checkpoints[gate["source_step"]]["context"]
+                lineage = context.get("source_indices", {}).get(gate["records_key"], ())
+                if _source_index(row["raw_row"], row["row_index"], lineage) is None:
+                    index = _matching_source_index(row["raw_row"], replay[next(iter(source[key]))]["tables"][key])
+            if index in (-1, _STORED_UNMAPPED_SOURCE_INDEX):
+                raise ResumeConflictError("reviewed row could not be mapped to a unique input row")
+            if key is None:
+                raise WorkflowInputError("reviewed row has no matching primary input")
+            for form_id in source[key]:
+                form = replay[form_id]
+                if index >= len(form["tables"][key]):
+                    raise WorkflowInputError("reviewed row has no matching primary input")
+                changes = form["edits"].setdefault(key, {}).setdefault(str(index), {})
+                for column, value in row["edited_values"].items():
+                    if column in changes and changes[column] != value:
+                        raise WorkflowInputError("conflicting reviews for the same input cell")
+                    changes[column] = value
+            versions[row["id"]] = (row["updated_at"], row["edited_values"])
+        if not versions:
+            raise WorkflowInputError("no reviewed rows to resubmit")
+        request = RunRequest(package_dir=package.package_dir, inputs=snapshot["inputs"], params=snapshot["params"],
+                             column_mappings=snapshot["column_mappings"], sheet_selections=snapshot.get("sheet_selections", {}),
+                             output_dir=snapshot["output_dir"])
+        return self.prepare_run(request, parent_run_id=run_id, reviews=versions, expected_sha256=package.manifest_sha256,
+                                replay=replay, background=background)
 
     @staticmethod
     def _scopes(bindings: dict[str, ConnectorBinding]) -> dict:
@@ -600,15 +981,18 @@ class WorkflowRunner:
                 raise ResumeIntegrityError("connector scope changed")
             request = RunRequest(package_dir=package.package_dir, run_id=run_id, inputs=snapshot["inputs"],
                                  params=snapshot["params"], column_mappings=snapshot["column_mappings"],
+                                 sheet_selections=snapshot.get("sheet_selections", {}),
                                  output_dir=snapshot["output_dir"])
         except Exception as exc:
             error = _safe_failure(exc, self.environment.secret_values(bindings.values()))
             setattr(error, "run_id", run_id)
             self.db.update_run(run_id, "failed", error_message=str(error))
             raise error from None
-        return self._attempt(run_id, request, package, bindings, on_event, snapshot["staging_name"], resume=True)
+        return self._attempt(run_id, request, package, bindings, on_event, snapshot["staging_name"], resume=True,
+                             replay=snapshot.get("replay"))
 
-    def _attempt(self, run_id, request, package, bindings, on_event, staging_name, *, resume: bool) -> RunResult:
+    def _attempt(self, run_id, request, package, bindings, on_event, staging_name, *, resume: bool,
+                 replay: Optional[Record] = None) -> RunResult:
         manifest = package.manifest
         nodes = manifest.topological_order()
         mode = self.sandbox.config.mode
@@ -629,6 +1013,7 @@ class WorkflowRunner:
             notify(self.db.append_step_event(run_id, node.id, node.type.value, status, **fields))
 
         outputs: dict[str, Record] = {}
+        contexts: dict[str, Record] = {}
         inputs_by_node: dict[str, _Inputs] = {}
         metrics = {}
         passed_count = quarantine_count = 0
@@ -656,7 +1041,8 @@ class WorkflowRunner:
                          for rule in node.config["conservation_rules"] if rule["kind"] == "numeric_sum"}
             unknown = ((request.inputs.keys() - {s.key for f in forms for s in f.inputs})
                        | (request.params.keys() - {p.name for f in forms for p in f.parameters})
-                       | (request.column_mappings.keys() - {m.table_key for f in forms for m in f.column_mappings}))
+                       | (request.column_mappings.keys() - {m.table_key for f in forms for m in f.column_mappings})
+                       | (request.sheet_selections.keys() - {s.key for f in forms for s in f.inputs if s.kind == "xlsx"}))
             for index, node in enumerate(nodes):
                 started = time.monotonic()
                 try:
@@ -668,6 +1054,7 @@ class WorkflowRunner:
                     config = node.typed_config()
                     if node.id in checkpoints:
                         saved = checkpoints[node.id]
+                        contexts[node.id] = saved["context"]
                         outputs[node.id] = saved["output"]
                         metrics[node.id] = saved["metrics"]
                         if isinstance(config, InputFormConfig):
@@ -686,7 +1073,7 @@ class WorkflowRunner:
                     if isinstance(config, InputFormConfig):
                         if unknown:
                             raise WorkflowInputError(f"undeclared inputs, parameters or mappings: {sorted(unknown)}")
-                        form = _form(config, request, baselines, staging)
+                        form = _form(config, request, baselines, staging, replay[node.id] if replay is not None else None)
                         context = form.checkpoint()
                         data.include(form)
                         output = dict(inputs=form.tables, params=form.params)
@@ -695,7 +1082,8 @@ class WorkflowRunner:
                         counts = [metrics[parent]["rows_out"] for parent in parents]
                         rows_in = sum(counts) if None not in counts else None
                         attempt = f"step-{index}-{uuid.uuid4().hex}" if resume else f"step-{index}"
-                        output, artifacts = self._python(config, package, data, parents, directory / attempt)
+                        output, artifacts, context["source_indices"] = self._python(
+                            config, package, data, parents, directory / attempt, staging, contexts)
                         missing_artifacts.difference_update(output)
                         records = output.get("records")
                         rows_out = len(records) if isinstance(records, list) else None
@@ -705,21 +1093,32 @@ class WorkflowRunner:
                         records = output.get("records", output.get("items"))
                         rows_out = len(records) if isinstance(records, list) else None
                         rows_in = rows_out if config.source_step else None
+                        if config.source_step:
+                            indices = contexts[config.source_step].get("source_indices", {}).get(config.records_key or "records")
+                            if indices is not None:
+                                # Batch writes return one receipt per request, in request order.
+                                context["source_indices"] = dict(records=indices, receipts=indices)
                     elif isinstance(config, GateStepConfig):
                         source = parents[config.source_step]
-                        output, quarantined = _gate(config, source, inputs_by_node[config.source_step].totals)
+                        indices = contexts[config.source_step].get("source_indices", {}).get(config.records_key, ())
+                        output, quarantined, context["source_indices"] = _gate(
+                            config, source, inputs_by_node[config.source_step], indices)
                         rows_in = len(source[config.records_key])
                         rows_out = len(output["passed_rows"])
                         rows_quarantined = len(quarantined)
                         passed_count = rows_out
                         quarantine_count = rows_quarantined
                     else:
-                        raise NotImplementedError(f"Node type '{node.type.value}' is not enabled in Milestone 2")
+                        raise NotImplementedError(f"Node type '{node.type.value}' is not enabled in Milestone 2 or 3")
                     outputs[node.id] = output
+                    contexts[node.id] = context
                     metrics[node.id] = dict(rows_in=rows_in, rows_out=rows_out, rows_quarantined=rows_quarantined,
                                             duration_ms=int((time.monotonic() - started) * 1000))
                     for secret in bound_secrets():
                         reject_secret([output, context, [list(a) for a in artifacts]], secret)
+                    for row in quarantined:
+                        if row["source_row_index"] == -1:
+                            row["source_row_index"] = _STORED_UNMAPPED_SOURCE_INDEX
                     notify(self.db.complete_node(run_id, node.id, node.type.value, output, context,
                                                  metrics[node.id], artifacts, quarantined))
                 except Exception as exc:
@@ -732,6 +1131,10 @@ class WorkflowRunner:
             artifacts = self.db.get_artifacts(run_id)
             summary = dict(nodes=metrics, passed_count=passed_count, quarantined_count=quarantine_count,
                            conservation_passed=True, artifacts=artifacts)
+            step_numbers = {node: {k: v for k, v in output["summary"].items() if type(v) in (int, float)}
+                            for node, output in outputs.items() if isinstance(output.get("summary"), dict)}
+            if step_numbers:
+                summary["step_numbers"] = step_numbers
             result = RunResult(run_id=run_id, status="completed", executor_mode=mode, summary=summary,
                                quarantine_count=quarantine_count, artifacts=artifacts, events=self.db.get_step_events(run_id))
             self.db.update_run(run_id, "completed", summary=summary)

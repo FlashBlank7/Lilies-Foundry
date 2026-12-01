@@ -34,11 +34,13 @@ CREATE TABLE IF NOT EXISTS runs (
     resume_claim_token TEXT,
     resume_claimed_at TEXT,
     worker_pid INTEGER,
-    lease_expires_at TEXT
+    lease_expires_at TEXT,
+    parent_run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL
 )
 """
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS registered_packages (package_dir TEXT PRIMARY KEY NOT NULL);
 CREATE TABLE IF NOT EXISTS connector_bindings (
     slot_name TEXT PRIMARY KEY NOT NULL,
     base_url TEXT NOT NULL,
@@ -93,10 +95,13 @@ CREATE TABLE IF NOT EXISTS quarantine_rows (
     run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
     node_id TEXT NOT NULL,
     row_index INTEGER NOT NULL CHECK(row_index >= 0),
+    source_row_index INTEGER NOT NULL CHECK(typeof(source_row_index)='integer' AND source_row_index >= 0),
     reason TEXT NOT NULL,
     raw_row_json TEXT NOT NULL,
     editable_columns_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
+    edited_values_json TEXT,
+    updated_at TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -176,6 +181,7 @@ EventStatus = Literal["queued", "running", "completed", "failed"]
 class _QuarantineRow(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     row_index: int = Field(ge=0)
+    source_row_index: int = Field(ge=0)
     reason: str
     raw_row: dict[str, Any]
     editable_columns: list[str]
@@ -220,9 +226,19 @@ class Database:
                     conn.execute("ALTER TABLE runs ADD COLUMN worker_pid INTEGER")
                 if columns and "lease_expires_at" not in columns:
                     conn.execute("ALTER TABLE runs ADD COLUMN lease_expires_at TEXT")
+                if columns and "parent_run_id" not in columns:
+                    conn.execute("ALTER TABLE runs ADD COLUMN parent_run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL")
             for statement in _SCHEMA.strip().split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(quarantine_rows)")}
+            if "source_row_index" not in review_columns:
+                conn.execute("ALTER TABLE quarantine_rows ADD COLUMN source_row_index INTEGER NOT NULL DEFAULT 0 "
+                             "CHECK(typeof(source_row_index)='integer' AND source_row_index >= 0)")
+                conn.execute("UPDATE quarantine_rows SET source_row_index=row_index")
+            for column in ("edited_values_json", "updated_at"):
+                if column not in review_columns:
+                    conn.execute(f"ALTER TABLE quarantine_rows ADD COLUMN {column} TEXT")
             if conn.execute("PRAGMA foreign_key_check").fetchone():
                 raise sqlite3.IntegrityError("invalid run references")
 
@@ -230,18 +246,38 @@ class Database:
     def create_run(self, run_id: str, package_id: str, package_version: str,
                    executor_mode: str = SandboxMode.DOCKER.value, status: RunStatus = "pending", *,
                    manifest_sha256: Optional[str] = None, package_dir: Optional[str] = None,
-                   request_snapshot: Optional[dict[str, Any]] = None, claim_token: Optional[str] = None) -> None:
+                   request_snapshot: Optional[dict[str, Any]] = None, claim_token: Optional[str] = None,
+                   parent_run_id: Optional[str] = None, reviews: Optional[dict[int, tuple[str, dict[str, Any]]]] = None,
+                   preflight_failure: Optional[tuple[str, NodeType, str]] = None) -> None:
         started = _now()
         finished = started if status in ("completed", "failed", "interrupted") else None
         with self.connect() as conn:
+            if parent_run_id is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                current = {row["id"]: (row["updated_at"], row["edited_values_json"]) for row in conn.execute(
+                    "SELECT id,updated_at,edited_values_json FROM quarantine_rows WHERE run_id=? AND status='reviewed'",
+                    (parent_run_id,))}
+                expected = {key: (stamp, _json(values)) for key, (stamp, values) in (reviews or {}).items()}
+                if not current or current != expected:
+                    raise ValueError("review selection changed; refresh before resubmitting")
+                conn.execute("UPDATE quarantine_rows SET status='resubmitted',updated_at=? WHERE run_id=? "
+                             "AND status='reviewed'", (started, parent_run_id))
             conn.execute(
                 "INSERT INTO runs(run_id, package_id, package_version, status, executor_mode, started_at, finished_at, "
-                "manifest_sha256,package_dir,request_snapshot_json,resume_claim_token,worker_pid,lease_expires_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "manifest_sha256,package_dir,request_snapshot_json,resume_claim_token,worker_pid,lease_expires_at,parent_run_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, package_id, package_version, status, SandboxMode(executor_mode).value, started, finished,
                  manifest_sha256, package_dir, _json(request_snapshot) if request_snapshot is not None else None,
-                 claim_token, os.getpid() if status == "running" else None, _lease_expiry() if status == "running" else None),
+                 claim_token, os.getpid() if status == "running" else None, _lease_expiry() if status == "running" else None,
+                 parent_run_id),
             )
+            if preflight_failure is not None:
+                if status != "failed":
+                    raise ValueError("preflight failure requires a failed run")
+                node_id, node_type, message = preflight_failure
+                conn.execute("UPDATE runs SET error_message=? WHERE run_id=?", (message, run_id))
+                conn.execute("INSERT INTO step_events(run_id,node_id,node_type,status,message,timestamp) "
+                             "VALUES (?,?,?,'failed',?,?)", (run_id, node_id, node_type.value, message, started))
 
     @_strict
     def update_run(self, run_id: str, status: RunStatus, summary: Optional[dict[str, Any]] = None,
@@ -327,11 +363,7 @@ class Database:
             now = _now()
             conn.execute("INSERT INTO node_checkpoints VALUES (?,?,?,?,?,?,?)",
                          (run_id, node_id, node_type, _json(output), _json(context), _json(metrics), now))
-            for item in quarantine:
-                row = _QuarantineRow.model_validate(item)
-                conn.execute("INSERT INTO quarantine_rows(run_id,node_id,row_index,reason,raw_row_json,"
-                             "editable_columns_json,created_at) VALUES (?,?,?,?,?,?,?)",
-                             (run_id, node_id, row.row_index, row.reason, _json(row.raw_row), _json(row.editable_columns), now))
+            self._insert_rows(conn, run_id, node_id, quarantine, now)
             conn.executemany("INSERT INTO artifacts(run_id,name,kind,file_path,sha256,size_bytes,created_at) "
                              "VALUES (?,?,?,?,?,?,?)", [(run_id, *artifact, now) for artifact in artifacts])
             return conn.execute(
@@ -363,14 +395,17 @@ class Database:
             conn.execute("UPDATE http_operations SET status=?,receipt_json=?,updated_at=? WHERE operation_id=?",
                          (status, _json(receipt), _now(), operation_id))
 
-    def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
+    def get_run(self, run_id: str, *, compact: bool = False) -> Optional[dict[str, Any]]:
+        columns = ("run_id,package_id,package_version,package_dir,parent_run_id,status,executor_mode,"
+                   "started_at,finished_at,error_message,summary_json") if compact else "*"
         with self.connect(read_only=True) as conn:
-            row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            row = conn.execute(f"SELECT {columns} FROM runs WHERE run_id=?", (run_id,)).fetchone()
             return _decode(row) if row is not None else None
 
-    def list_runs(self) -> list[dict[str, Any]]:
+    def list_runs(self, *, compact: bool = False) -> list[dict[str, Any]]:
+        columns = "run_id,package_id,package_version,status,started_at" if compact else "*"
         with self.connect(read_only=True) as conn:
-            return [_decode(row) for row in conn.execute("SELECT * FROM runs ORDER BY started_at DESC, run_id")]
+            return [_decode(row) for row in conn.execute(f"SELECT {columns} FROM runs ORDER BY started_at DESC, run_id")]
 
     @_strict
     def append_step_event(self, run_id: str, node_id: str, node_type: str, status: EventStatus,
@@ -395,18 +430,36 @@ class Database:
 
     @_strict
     def insert_quarantine_rows(self, run_id: str, node_id: str, rows: Iterable[dict[str, Any]]) -> None:
-        created = _now()
         with self.connect() as conn:
-            for item in rows:
-                row = _QuarantineRow.model_validate(item)
-                conn.execute(
-                    "INSERT INTO quarantine_rows(run_id,node_id,row_index,reason,raw_row_json,"
-                    "editable_columns_json,created_at) VALUES (?,?,?,?,?,?,?)",
-                    (run_id, node_id, row.row_index, row.reason, _json(row.raw_row), _json(row.editable_columns), created),
-                )
+            self._insert_rows(conn, run_id, node_id, rows, _now())
+
+    @staticmethod
+    def _insert_rows(conn: sqlite3.Connection, run_id: str, node_id: str,
+                     rows: Iterable[dict[str, Any]], created: str) -> None:
+        for item in rows:
+            row = _QuarantineRow.model_validate({"source_row_index": item.get("row_index"), **item})
+            conn.execute("INSERT INTO quarantine_rows(run_id,node_id,row_index,source_row_index,reason,raw_row_json,"
+                         "editable_columns_json,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                         (run_id, node_id, row.row_index, row.source_row_index, row.reason, _json(row.raw_row),
+                          _json(row.editable_columns), created))
 
     def get_quarantine_rows(self, run_id: str) -> list[dict[str, Any]]:
         return self._children("quarantine_rows", run_id)
+
+    def review_row(self, run_id: str, row_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            query = "SELECT * FROM quarantine_rows WHERE run_id=? AND id=?"
+            row = conn.execute(query, (run_id, row_id)).fetchone()
+            if row is None:
+                raise KeyError(row_id)
+            record = _decode(row)
+            if not updates or updates.keys() - set(record["editable_columns"]):
+                raise ValueError("updates must contain only declared editable columns")
+            merged = {**(record["edited_values"] or {}), **updates}
+            conn.execute("UPDATE quarantine_rows SET edited_values_json=?,updated_at=?,status='reviewed' WHERE id=?",
+                         (_json(merged), _now(), row_id))
+            return _decode(conn.execute(query, (run_id, row_id)).fetchone())
 
     @_strict
     def record_artifact(self, run_id: str, name: str, kind: str, file_path: str, sha256: str,

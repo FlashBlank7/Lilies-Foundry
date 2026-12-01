@@ -133,6 +133,14 @@ class InputSlotSpec(_ManifestModel):
     required: bool = True
     description: str = ""
     column_mapping_key: Optional[str] = None
+    sheet_name: Optional[Annotated[str, Field(min_length=1)]] = None
+    allow_empty: bool = False
+
+    @model_validator(mode="after")
+    def validate_sheet(self) -> InputSlotSpec:
+        if self.sheet_name is not None and self.kind != "xlsx":
+            raise ValueError("sheet_name requires an xlsx slot")
+        return self
 
     @property
     def effective_mapping_key(self) -> str:

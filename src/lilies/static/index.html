@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Lilies Appliance · 工作流运行台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="mast">
+    <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <h1>Lilies Appliance <span>· 工作流运行台</span></h1>
+    <span class="mode" id="mode">连接中</span>
+  </header>
+  <main>
+    <section class="toolbar" aria-label="工作区选择">
+      <label>已部署工作流<select id="package-select" aria-label="已部署工作流"></select></label>
+      <label>运行历史<select id="run-history-select" aria-label="运行历史"></select></label>
+      <button id="btn-refresh-runs" title="刷新运行历史">↻ 刷新</button>
+    </section>
+    <p id="notice" role="status" aria-live="polite" hidden></p>
+    <div class="workspace">
+      <aside class="panel topology" id="dag-panel">
+        <div class="panel-title"><span class="icon" aria-hidden="true">⑂</span><h2>只读工作流拓扑 <small>(Read-Only DAG)</small></h2></div>
+        <div class="flow-name"><strong id="flow-name">等待工作流</strong><span id="flow-version"></span></div>
+        <div id="dag-nodes"></div>
+      </aside>
+      <div class="panels">
+        <section id="intake-panel" class="panel">
+          <div class="panel-title"><span class="icon" aria-hidden="true">⇥</span><h2>参数与跨厂商表头映射</h2></div>
+          <form id="intake-form"><div id="intake-fields"></div>
+            <div class="actions"><button class="primary" id="btn-run-workflow" disabled><span aria-hidden="true">▷</span> 启动运行</button></div>
+          </form>
+          <template id="recent-upload-field"><label>最近上传<select></select></label></template>
+        </section>
+        <section id="quarantine-panel" class="panel">
+          <div class="panel-title"><span class="icon amber" aria-hidden="true">!</span><h2>异常行人工复核台 <small>Quarantine</small></h2><b id="quarantine-count">0</b></div>
+          <div class="scroll"><table id="quarantine-table"><thead><tr><th>源行索引</th><th>原因 / 上下文</th><th>可编辑列</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+          <div class="actions"><button type="button" id="btn-rerun-quarantine" disabled>保存并重跑批次</button></div>
+        </section>
+        <section id="results-panel" class="panel">
+          <div class="panel-title"><span class="icon" aria-hidden="true">▦</span><h2>运行指标与报表下载</h2></div>
+          <div class="metrics"><div>运行状态<strong id="metric-status">待运行</strong></div><div>通过行数<strong id="metric-passed">—</strong></div><div>隔离行数<strong id="metric-quarantined">—</strong></div><div>守恒校验<strong id="metric-conservation">—</strong></div></div>
+          <div id="step-numbers"></div><div id="downloads"></div>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

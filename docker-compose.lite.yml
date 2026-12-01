@@ -1,0 +1,41 @@
+services:
+  lilies-appliance:
+    build:
+      context: .
+      dockerfile: docker/appliance.Dockerfile
+    ports:
+      - "127.0.0.1:8000:8000"
+    # Run Compose from the project directory. On a Linux daemon, prepare ./data
+    # writable by UID 10001 and set LILIES_DOCKER_GID to the socket's group ID.
+    # Load lilies-python-step:latest on the daemon before starting a compute run.
+    # Set LILIES_HOST_ROOT to the daemon's absolute Linux path to this project
+    # (default /srv/lilies, Docker Desktop e.g. /run/desktop/mnt/host/g/CodeField/lilies-v2).
+    # Child containers use that path for package, frozen input and output mounts.
+    environment:
+      LILIES_DATA_DIR: ${LILIES_HOST_ROOT:-/srv/lilies}/data
+      LILIES_PACKAGES_DIR: ${LILIES_HOST_ROOT:-/srv/lilies}/examples
+    group_add:
+      - "${LILIES_DOCKER_GID:-0}"
+    volumes:
+      - type: bind
+        source: ./data
+        target: /app/data
+      - type: bind
+        source: ./examples
+        target: /app/packages
+        read_only: true
+      - type: bind
+        source: ./data
+        target: ${LILIES_HOST_ROOT:-/srv/lilies}/data
+      - type: bind
+        source: ./examples
+        target: ${LILIES_HOST_ROOT:-/srv/lilies}/examples
+        read_only: true
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3

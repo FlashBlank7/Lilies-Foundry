@@ -1,0 +1,75 @@
+{
+  "package_id": "g2-jewelry",
+  "version": "1.0.0",
+  "name": "珠宝促销分析",
+  "description": "按销售交易和促销代码分类汇总订单、净销售额、毛利及退货。验收样本保留所选门店的完整营业日和订单行，标识已匿名化，并附四条受控异常行。",
+  "nodes": [
+    {
+      "id": "intake",
+      "type": "input_form",
+      "title": "读取销售明细与促销分类",
+      "config": {
+        "inputs": [
+          {"key": "transactions", "kind": "xlsx", "sheet_name": "销售交易明细表"},
+          {"key": "promo_lookup", "kind": "xlsx", "sheet_name": "促销商品关联表"}
+        ],
+        "column_mappings": [
+          {
+            "table_key": "transactions",
+            "allow_extra_columns": false,
+            "columns": [
+              {"canonical_name": "order_no", "label": "销售单据编号", "dtype": "string", "aliases": ["销售单据编号"]},
+              {"canonical_name": "line_no", "label": "行项目号", "dtype": "string", "aliases": ["行项目号"]},
+              {"canonical_name": "sku", "label": "商品编号", "dtype": "string", "aliases": ["商品编号"]},
+              {"canonical_name": "store_code", "label": "门店代码", "dtype": "string", "aliases": ["门店代码", "门店/工厂代码"]},
+              {"canonical_name": "ship_date", "label": "发货日期", "dtype": "datetime", "aliases": ["发货日期"]},
+              {"canonical_name": "quantity", "label": "销售数量", "dtype": "float", "aliases": ["销售数量"]},
+              {"canonical_name": "material_type", "label": "物料类型描述", "dtype": "string", "aliases": ["物料类型描述"]},
+              {"canonical_name": "retail_price", "label": "零售金额", "dtype": "float", "aliases": ["RTLPC_C"]},
+              {"canonical_name": "discount", "label": "折扣金额", "dtype": "float", "aliases": ["折扣金额"]},
+              {"canonical_name": "gross_profit", "label": "后毛利润", "dtype": "float", "aliases": ["后毛利润"]},
+              {"canonical_name": "vip_flag", "label": "VIP 标记", "dtype": "string", "aliases": ["VIP标记"]},
+              {"canonical_name": "promo_code", "label": "促销代码", "dtype": "string", "aliases": ["促销代码"]}
+            ]
+          },
+          {
+            "table_key": "promo_lookup",
+            "allow_extra_columns": false,
+            "columns": [
+              {"canonical_name": "promo_code", "label": "促销代码", "dtype": "string", "aliases": ["促销代码"]},
+              {"canonical_name": "promo_category", "label": "促销类别", "dtype": "string", "aliases": ["促销类别"]}
+            ]
+          }
+        ],
+        "parameters": [
+          {"name": "sigma_multiplier", "label": "普通客户异常金额诊断倍数", "param_type": "float", "default": 3.0, "min_value": 0}
+        ]
+      }
+    },
+    {
+      "id": "analyze_promo",
+      "type": "python_step",
+      "title": "复算促销与销售指标",
+      "depends_on": ["intake"],
+      "config": {
+        "script": "steps/analyze_promo.py",
+        "output_keys": ["records", "summary", "promo_kpi_report", "promo_metrics"]
+      }
+    },
+    {
+      "id": "quality_gate",
+      "type": "gate_step",
+      "title": "分流异常并校验行数",
+      "depends_on": ["analyze_promo"],
+      "config": {
+        "source_step": "analyze_promo",
+        "editable_columns": ["order_no", "line_no", "sku", "store_code", "ship_date", "quantity", "material_type", "retail_price", "discount", "gross_profit", "vip_flag", "promo_code"],
+        "conservation_rules": [{"kind": "row_count"}]
+      }
+    }
+  ],
+  "output_artifacts": [
+    {"name": "promo_kpi_report", "kind": "xlsx", "path_key": "promo_kpi_report"},
+    {"name": "promo_metrics", "kind": "json", "path_key": "promo_metrics"}
+  ]
+}

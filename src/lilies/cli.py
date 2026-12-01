@@ -37,6 +37,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("package_dir", type=Path)
     run.add_argument("--inputs", required=True)
     run.add_argument("--column-mapping", default="{}")
+    run.add_argument("--sheet-selection", default="{}")
     run.add_argument("--params", default="{}")
     run.add_argument("--out-dir", type=Path)
     env = commands.add_parser("env").add_subparsers(dest="operation", required=True)
@@ -85,7 +86,7 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "run":
         request = RunRequest(package_dir=args.package_dir, inputs=_json_object(args.inputs),
                              column_mappings=_json_object(args.column_mapping), params=_json_object(args.params),
-                             output_dir=args.out_dir)
+                             sheet_selections=_json_object(args.sheet_selection), output_dir=args.out_dir)
         return runner.run(request).model_dump(mode="json")
     db = runner.db
     if args.operation == "list":
