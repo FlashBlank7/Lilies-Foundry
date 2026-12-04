@@ -1,0 +1,73 @@
+{
+  "package_id": "p01-flipchip",
+  "version": "1.0.0",
+  "name": "倒装焊接压力区间寻优",
+  "model_slots": [
+    {
+      "slot": "classifier",
+      "filename": "business_focal_4class_nodate.pkl",
+      "sha256": "271fbd86b79a6f5546baded1d8bf4138730eefdee3ff66c852a03476e2d05719"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "intake",
+      "type": "input_form",
+      "config": {
+        "inputs": [
+          {
+            "key": "chips",
+            "kind": "csv"
+          }
+        ]
+      }
+    },
+    {
+      "id": "compute",
+      "type": "python_step",
+      "depends_on": [
+        "intake"
+      ],
+      "config": {
+        "script": "steps/optimize_pressure.py",
+        "output_keys": [
+          "records",
+          "pressure_recommendations",
+          "scan_summary"
+        ],
+        "timeout_seconds": 300,
+        "required_blobs": {
+          "classifier": "classifier"
+        }
+      }
+    },
+    {
+      "id": "review",
+      "type": "gate_step",
+      "depends_on": [
+        "compute"
+      ],
+      "config": {
+        "source_step": "compute",
+        "editable_columns": [],
+        "conservation_rules": [
+          {
+            "kind": "row_count"
+          }
+        ]
+      }
+    }
+  ],
+  "output_artifacts": [
+    {
+      "name": "pressure_recommendations",
+      "kind": "csv",
+      "path_key": "pressure_recommendations"
+    },
+    {
+      "name": "scan_summary",
+      "kind": "json",
+      "path_key": "scan_summary"
+    }
+  ]
+}

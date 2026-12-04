@@ -1,0 +1,87 @@
+{
+  "package_id": "p04-ingot-cut",
+  "version": "1.0.0",
+  "name": "硅棒划线、配棒与排产",
+  "nodes": [
+    {
+      "id": "intake",
+      "type": "input_form",
+      "config": {
+        "inputs": [
+          {
+            "key": "orders",
+            "kind": "records"
+          },
+          {
+            "key": "raw_bars",
+            "kind": "records"
+          },
+          {
+            "key": "equipment_rules",
+            "kind": "records"
+          },
+          {
+            "key": "inventory_bars",
+            "kind": "records"
+          }
+        ]
+      }
+    },
+    {
+      "id": "compute",
+      "type": "python_step",
+      "depends_on": [
+        "intake"
+      ],
+      "config": {
+        "script": "steps/cut_and_schedule.py",
+        "output_keys": [
+          "records",
+          "cutting_plans",
+          "pairing_results",
+          "fulfillment_summary",
+          "schedule_report"
+        ],
+        "timeout_seconds": 300
+      }
+    },
+    {
+      "id": "review",
+      "type": "gate_step",
+      "depends_on": [
+        "compute"
+      ],
+      "config": {
+        "source_step": "compute",
+        "editable_columns": [],
+        "conservation_rules": [
+          {
+            "kind": "row_count"
+          }
+        ]
+      }
+    }
+  ],
+  "output_artifacts": [
+    {
+      "name": "cutting_plans",
+      "kind": "csv",
+      "path_key": "cutting_plans"
+    },
+    {
+      "name": "pairing_results",
+      "kind": "csv",
+      "path_key": "pairing_results"
+    },
+    {
+      "name": "fulfillment_summary",
+      "kind": "csv",
+      "path_key": "fulfillment_summary"
+    },
+    {
+      "name": "schedule_report",
+      "kind": "json",
+      "path_key": "schedule_report"
+    }
+  ]
+}

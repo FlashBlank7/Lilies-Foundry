@@ -1,0 +1,90 @@
+{
+  "package_id": "d02-supplier-recon",
+  "version": "1.0.0",
+  "name": "供应商拆账结算",
+  "nodes": [
+    {
+      "id": "intake",
+      "type": "input_form",
+      "config": {
+        "inputs": [
+          {
+            "key": "statement",
+            "kind": "xlsx",
+            "sheet_name": "结款对账单"
+          },
+          {
+            "key": "orders",
+            "kind": "xlsx",
+            "sheet_name": "订单核算明细"
+          },
+          {
+            "key": "refunds",
+            "kind": "xlsx",
+            "sheet_name": "线上售后"
+          }
+        ],
+        "column_mappings": [
+          {
+            "table_key": "refunds",
+            "allow_extra_columns": true,
+            "columns": [
+              {
+                "canonical_name": "supplier_name",
+                "aliases": [
+                  "供应商名称"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "compute",
+      "type": "python_step",
+      "depends_on": [
+        "intake"
+      ],
+      "config": {
+        "script": "steps/split_settlement.py",
+        "output_keys": [
+          "records",
+          "supplier_settlements_bundle",
+          "reconciliation_audit"
+        ],
+        "timeout_seconds": 300
+      }
+    },
+    {
+      "id": "review",
+      "type": "gate_step",
+      "depends_on": [
+        "compute"
+      ],
+      "config": {
+        "source_step": "compute",
+        "editable_columns": [
+          "supplier_name"
+        ],
+        "conservation_rules": [
+          {
+            "kind": "row_count"
+          }
+        ]
+      }
+    }
+  ],
+  "output_artifacts": [
+    {
+      "name": "supplier_settlements_bundle",
+      "kind": "xlsx",
+      "path_key": "supplier_settlements_bundle"
+    },
+    {
+      "name": "reconciliation_audit",
+      "kind": "json",
+      "path_key": "reconciliation_audit"
+    }
+  ]
+}
