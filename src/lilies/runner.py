@@ -179,13 +179,13 @@ def _sheet_rows(sheet):
     if not width:
         return [], iter(())
     rows = iter(sheet.values)
-    first = next(rows, ())[:width]
+    first = tuple(next(rows, ())[:width])
     headers = _sheet_headers(first + (None,) * (width - len(first)))
     numbered = enumerate(rows, start=2)
     if not headers:
         headers = [f"_unnamed_col_{i + 1}" for i in range(width)]
         numbered = ((i, row) for i, row in numbered if _populated_width(row))
-    return headers, ((i, row[:width] + (None,) * max(0, width - len(row)))
+    return headers, ((i, tuple(row[:width]) + (None,) * max(0, width - len(row)))
                      for i, row in numbered)
 
 
@@ -852,7 +852,9 @@ class WorkflowRunner:
 
         def infer(payload):
             return self.model_host.complete_json(binding, system, json.dumps(payload, ensure_ascii=False,
-                                                                             allow_nan=False), config.output_schema)
+                                                                             allow_nan=False), config.output_schema,
+                                                 context_policy=config.context_policy, tool_contracts=[],
+                                                 enforce_contract_hash=config.enforce_contract_hash)
 
         if config.source_step is None:
             output = infer(dict(inputs=data.tables, params=data.params))

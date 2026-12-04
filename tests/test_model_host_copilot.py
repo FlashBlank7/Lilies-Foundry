@@ -2,22 +2,28 @@ from __future__ import annotations
 
 import copy
 import json
+import sqlite3
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 
 import pytest
 from pydantic import ValidationError
 
-from lilies.api import create_app
-from lilies.cas import BlobIntegrityError, BlobNotFoundError, canonical_contract_hash
+from lilies.api import appliance_app, create_app
+from lilies.cas import BlobIntegrityError, BlobNotFoundError, BlobStore, canonical_contract_hash
 from lilies.cli import main
 from lilies.copilot import COPILOT_CONTEXT_POLICY, COPILOT_OUTPUT_SCHEMA, COPILOT_TOOL_CONTRACTS, copilot_contract_hash
+from lilies.db import Database
 from lilies.manifest import WorkflowManifest
-from lilies.model_host import (AdapterRegistration, ContractHashMismatchError, ModelOutputError, ModelRegistration,
-                               ModelUnavailableError, evaluate_contract_health)
+from lilies.model_host import (AdapterRegistration, ContractHashMismatchError, ModelBinding, ModelOutputError,
+                               ModelRegistration, ModelRegistry, ModelUnavailableError, _prepare_vllm_layout,
+                               evaluate_contract_health, probe_model_environment)
 from lilies.runner import RunRequest, WorkflowRunner
 from lilies.sandbox import SandboxConfig, SandboxMode
+from test_manifest import link_directory
 from test_workbench_api import exchange, upload
 
 
@@ -35,6 +41,11 @@ def upstream():
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            self.send_response(200 if self.path in reply else 404)
+            self.end_headers()
+            self.wfile.write(json.dumps(reply.get(self.path)).encode())
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, self.headers.get("Authorization"), body))
@@ -42,7 +53,8 @@ def upstream():
             if reply.get("location"):
                 self.send_header("Location", reply["location"])
             self.end_headers()
-            self.wfile.write(json.dumps({"choices": [{"message": {"content": reply["content"]}}]}).encode())
+            content = reply["handler"](body) if "handler" in reply else reply["content"]
+            self.wfile.write(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
@@ -336,27 +348,272 @@ def test_mock_map_and_local_schema_references(tmp_path):
         runner.model_host.complete_json("base", "system", "other", {"$ref": "https://unlisted.invalid/shape"})
 
 
+@pytest.mark.parametrize("overrides", [{}, {"base_model_name_or_path": ""}, {"base_model_name_or_path": None},
+                                       {"base_model_name_or_path": "  "}])
+def test_vllm_layout_optional_base_name(tmp_path, monkeypatch, overrides):
+    layout = tmp_path / "layout"
+    monkeypatch.setenv("LILIES_VLLM_ADAPTER_DIR", str(layout))
+    monkeypatch.setenv("LILIES_VLLM_BASE_MODEL_PATH", "/models/base")
+    runner = WorkflowRunner.from_data_dir(tmp_path)
+    model = ModelRegistration(model_id="main", served_model_name="shared", provider_kind="vllm",
+                              endpoint_url="http://localhost")
+    weights = runner.blob_store.ingest_bytes(b"weights")
+    config = dict(peft_type="LORA", **overrides)
+    adapter = AdapterRegistration(slot_name="slot", adapter_id="patch", base_model_id=model.model_id,
+                                  blob_sha256=weights.sha256, expected_contract_hash="0"*64,
+                                  adapter_metadata={"adapter_config": config})
+    binding = ModelBinding(model, adapter, weights.path)
+    if overrides:
+        with pytest.raises(ValueError, match="base_model_name_or_path"):
+            _prepare_vllm_layout(runner.db, layout, binding)
+        assert not layout.exists()
+    else:
+        _prepare_vllm_layout(runner.db, layout, binding)
+        published = json.loads((layout / "patch/adapter_config.json").read_bytes())
+        assert published["base_model_name_or_path"] == "/models/base"
+
+
+def minimal_gguf(key="general.tags", tensor_prefix="blk.0.attn_q.weight", *, alignment=None, offsets=None):
+    def string(value):
+        raw = value.encode("utf-8")
+        return struct.pack("<Q", len(raw)) + raw
+
+    fields = [("general.type", 8, string("adapter")), ("adapter.type", 8, string("lora")),
+              ("general.architecture", 8, string("qwen2")), ("adapter.lora.alpha", 6, struct.pack("<f", 1)),
+              (key, 9, struct.pack("<IQ", 8, 1) + string("test"))]
+    if alignment is not None:
+        fields.append(("general.alignment", 4, struct.pack("<I", alignment)))
+    alignment = alignment or 32
+    offsets = offsets or (0, ((2 + alignment - 1) // alignment) * alignment)
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 2, len(fields))
+    for key, kind, value in fields:
+        header += string(key) + struct.pack("<I", kind) + value
+    for side, offset in zip("ab", offsets):
+        header += string(tensor_prefix + ".lora_" + side) + struct.pack("<IQQIQ", 2, 1, 1, 1, offset)
+    return header + bytes(-len(header) % alignment) + bytes(max(offsets) + 2)
+
+
 def test_llama_cpp_selects_preloaded_adapter_per_request(tmp_path, upstream):
-    url, calls, _ = upstream
+    url, calls, reply = upstream
     runner = WorkflowRunner.from_data_dir(tmp_path)
     runner.model_registry.register_model(ModelRegistration(
-        model_id="main", provider_kind="llama_cpp", endpoint_url=url, served_model_name="base"))
+        model_id="main", provider_kind="llama_cpp", endpoint_url=url + "/v1", served_model_name="base"))
     digest = runner.blob_store.ingest_bytes(b"adapter").sha256
-    for index, metadata in enumerate([None, {"lora_id": 6}]):
-        slot = f"slot-{index}"
-        registration = dict(adapter_id=f"patch-{index}", base_model_id="main", slot_name=slot, blob_sha256=digest,
-                            expected_contract_hash="0" * 64)
-        runner.model_registry.bind_adapter(AdapterRegistration(**registration, adapter_metadata=metadata))
-        runner.model_host.complete_json(slot, "", "", SCHEMA)
-        path, _, payload = calls[-1]
-        assert path == "/v1/chat/completions" and payload["model"] == "base"
-        assert payload["lora"] == [{"id": 6 if metadata else 0, "scale": 1.0}]
-        assert "extra_body" not in payload
-    for invalid in (True, -1, 0.5, "1"):
-        with pytest.raises(ValidationError):
-            AdapterRegistration(**registration, adapter_metadata={"lora_id": invalid})
-    runner.model_host.complete_json("main", "", "", SCHEMA)
-    assert "lora" not in calls[-1][2]
+    gguf = runner.blob_store.ingest_bytes(minimal_gguf()).sha256
+    expected = canonical_contract_hash(POLICY, [], SCHEMA)
+    reg = dict(adapter_id="patch", base_model_id="main", slot_name="slot", blob_sha256=digest,
+               expected_contract_hash=expected)
+    for path in ("patch.gguf", "/models/./a.gguf", "/models/../a.gguf", "//models/a.gguf",
+                 "/models//a.gguf", "/models/a.gguf/"):
+        with pytest.raises(ValidationError, match="absolute path"):
+            AdapterRegistration(**reg, adapter_metadata={"server_lora_path": path})
+    with pytest.raises(ValueError, match="gguf_sha256"):
+        runner.model_registry.bind_adapter(AdapterRegistration(**reg))
+    runner.model_registry.bind_adapter(AdapterRegistration(**reg, adapter_metadata={"gguf_sha256": gguf}))
+    host = runner.model_host
+    for policy in (None, dict(POLICY, template_version=2)):
+        with pytest.raises(ContractHashMismatchError):
+            host.complete_json("slot", "", "", SCHEMA, context_policy=policy, enforce_contract_hash=True)
+    target = "/models/loras/" + gguf + ".gguf"
+    published = (tmp_path / "blobs/llamacpp" / (gguf + ".gguf")).resolve().as_posix()
+    other = "/other/mount/" + gguf + ".gguf"
+    for target_id, path in ((1, target), (0, published)):
+        entries = [dict(id=1-target_id, path=other), dict(id=target_id, path=path)]
+        for inventory in (entries, entries[::-1]):
+            reply["/lora-adapters"] = inventory
+            host.complete_json("slot", "", "", SCHEMA, context_policy=POLICY, enforce_contract_hash=True)
+            assert calls[-1][2]["lora"] == [{"id": target_id, "scale": 1.0}]
+    for inventory in ([], [dict(id=0, path=other)], [dict(id=i, path=target) for i in (0, 1)],
+                      [dict(id=True, path=target)], [dict(id=-1, path=target)],
+                      [dict(id=1, path=target.replace("/loras/", "/loras\\"))], [dict(id=1, path=target.replace("/loras/", "/./loras/"))],
+                      [dict(id=1, path=target.replace("/", "\\"))]):
+        reply["/lora-adapters"] = inventory
+        with pytest.raises(ModelUnavailableError):
+            host.complete_json("slot", "", "", SCHEMA)
+    del reply["/lora-adapters"]
+    with pytest.raises(ModelUnavailableError):
+        host.complete_json("slot", "", "", SCHEMA)
+    assert len(calls) == 4
+    host.complete_json("main", "", "", SCHEMA)
+    assert calls[-1][2]["lora"] == []
+    reg.update(slot_name="explicit", adapter_id="explicit",
+               adapter_metadata={"gguf_sha256": gguf, "server_lora_path": "C:\\models\\" + gguf + ".gguf"})
+    runner.model_registry.bind_adapter(AdapterRegistration(**reg))
+    reply["/lora-adapters"] = [dict(id=0, path=target)]
+    with pytest.raises(ModelUnavailableError):
+        host.complete_json("explicit", "", "", SCHEMA)
+    reply["/lora-adapters"].append(dict(id=1, path="c:/models/" + gguf + ".gguf"))
+    host.complete_json("explicit", "", "", SCHEMA)
+    assert calls[-1][2]["lora"] == [{"id": 1, "scale": 1.0}]
+    for prefix in ("C:/models/other/../", "c:\\models\\.\\"):
+        reply["/lora-adapters"] = [dict(id=1, path=prefix + gguf + ".gguf")]
+        with pytest.raises(ModelUnavailableError):
+            host.complete_json("explicit", "", "", SCHEMA)
+    reg.update(slot_name="unc", adapter_id="unc", adapter_metadata={
+        "gguf_sha256": gguf, "server_lora_path": "//SERVER/Share/" + gguf + ".gguf"})
+    runner.model_registry.bind_adapter(AdapterRegistration(**reg))
+    for prefix in ("\\\\server\\SHARE\\", "//server/share/"):
+        reply["/lora-adapters"] = [dict(id=3, path=prefix + gguf + ".gguf")]
+        host.complete_json("unc", "", "", SCHEMA)
+        assert calls[-1][2]["lora"] == [{"id": 3, "scale": 1.0}]
+        reply["/lora-adapters"][0]["path"] = prefix + "dir/../" + gguf + ".gguf"
+        with pytest.raises(ModelUnavailableError):
+            host.complete_json("unc", "", "", SCHEMA)
+
+
+@pytest.mark.parametrize("linked_dir", [".", "blobs", "blobs/sha256", "blobs/llamacpp"])
+def test_gguf_layout_rejects_linked_directories(tmp_path, linked_dir):
+    home, outside = tmp_path / "data", tmp_path / "other"
+    link = home / linked_dir
+    outside.mkdir()
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link_directory(link, outside)
+    db, store = Database(home / "lilies.db"), BlobStore(home)
+    db.init_schema()
+    registry = ModelRegistry(db, store)
+    registry.register_model(ModelRegistration(model_id="main", provider_kind="llama_cpp",
+        endpoint_url="http://localhost", served_model_name="base"))
+    digest = store.ingest_bytes(minimal_gguf()).sha256
+    adapter = AdapterRegistration(adapter_id="patch", slot_name="slot", base_model_id="main",
+        blob_sha256=store.ingest_bytes(b"adapter").sha256, expected_contract_hash="0"*64,
+        adapter_metadata={"gguf_sha256": digest})
+    with pytest.raises(ValueError, match="linked adapter layout"):
+        registry.bind_adapter(adapter)
+    assert not list(outside.rglob("*.gguf")) and not registry.list_models()["adapters"]
+    assert linked_dir != "blobs" or not (outside / "llamacpp").exists()
+
+
+def test_gguf_layout_rechecked_after_samefile(tmp_path, monkeypatch):
+    runner = WorkflowRunner.from_data_dir(tmp_path)
+    runner.model_registry.register_model(ModelRegistration(model_id="main", provider_kind="llama_cpp",
+        endpoint_url="http://localhost", served_model_name="base"))
+    blob = runner.blob_store.ingest_bytes(minimal_gguf())
+    adapter = AdapterRegistration(adapter_id="patch", slot_name="slot", base_model_id="main",
+        blob_sha256=blob.sha256, expected_contract_hash="0"*64, adapter_metadata={"gguf_sha256": blob.sha256})
+    directory = tmp_path / "blobs/llamacpp"
+    samefile, is_symlink = Path.samefile, Path.is_symlink
+    verified = False
+
+    def check_identity(path, other):
+        nonlocal verified
+        verified = samefile(path, other)
+        return verified
+
+    monkeypatch.setattr(Path, "samefile", check_identity)
+    monkeypatch.setattr(Path, "is_symlink", lambda path: (verified and path == directory) or is_symlink(path))
+    with pytest.raises(ValueError, match="linked adapter layout"):
+        runner.model_registry.bind_adapter(adapter)
+    assert verified and not runner.model_registry.list_models()["adapters"]
+
+
+def test_probe_requires_deployed_prompt_template(tmp_path, upstream):
+    url, _, reply = upstream
+    catalog = tmp_path / "packages"
+    package, _ = sample(catalog)
+    runner = WorkflowRunner.from_data_dir(tmp_path)
+    runner.model_registry.register_model(ModelRegistration(model_id="semantic", provider_kind="vllm",
+        served_model_name="shared", endpoint_url=url))
+    reply["/v1/models"] = {"data": [{"id": "shared"}]}
+    assert probe_model_environment(tmp_path, packages_dir=catalog)["packages"]["sample"]["runnable"] is True
+
+    template = package / "prompts/read"
+    template.unlink()
+    status = probe_model_environment(tmp_path, packages_dir=catalog)["packages"][str(package.resolve())]
+    assert status["runnable"] is False and status["runnable_in_lite"] is False
+    assert str(template) in status["error"]
+
+    package.rename(catalog / "broken.lilies")
+    sample(catalog)
+    assert probe_model_environment(tmp_path, packages_dir=catalog)["packages"]["sample"] == dict(
+        error="ambiguous deployed package id", runnable=False, runnable_in_lite=False)
+
+
+@pytest.mark.parametrize("registered,backend", [(True, "vllm"), (True, "openai_compatible"), (False, "llama_cpp")])
+def test_probe_base_slot(tmp_path, upstream, monkeypatch, registered, backend):
+    url, calls, reply = upstream
+    if registered:
+        runner = WorkflowRunner.from_data_dir(tmp_path)
+        runner.model_registry.register_model(ModelRegistration(model_id="base", provider_kind=backend,
+                                             served_model_name="shared", endpoint_url=url))
+        runner.model_registry.register_model(ModelRegistration(model_id="unused", provider_kind="vllm",
+                                             served_model_name="other", endpoint_url=url))
+    else:
+        monkeypatch.setenv("LILIES_MODEL_BACKEND", backend)
+        monkeypatch.setenv("LILIES_MODEL_ENDPOINT", url)
+        reply["/health"] = {"status": "ok"}
+        fresh = probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")
+        assert fresh["slots"]["base"]["ready"] and fresh["recommended_tier"] == backend
+        assert not fresh["packages"] and not list(tmp_path.iterdir())
+        del reply["/health"]
+    package, doc = sample(tmp_path / "packages")
+    cfg = doc["nodes"][1]["config"]
+    cfg["model_slot"] = "base"
+    (package / "manifest.json").write_text(json.dumps(doc))
+    assert probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["packages"]["sample"]["blocked_slots"] == ["base"]
+    reply.update({"/v1/models": {"data": [None, {}, {"id": 1}, {"id": ""}, {"id": "shared"}]}, "/health": {"status": "ok"}})
+    report = probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")
+    assert report["packages"]["sample"]["blocked_slots"] == [] and report["slots"]["base"]["ready"] is True
+    assert report["recommended_tier"] == ("vllm" if backend == "openai_compatible" else backend)
+    if registered:
+        assert report["slots"]["unused"]["ready"] is False
+        reply["/v1/models"]["data"].append({"id": "other"})
+        assert probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["slots"]["unused"]["ready"] is True
+    cfg["enforce_contract_hash"] = True
+    (package / "manifest.json").write_text(json.dumps(doc))
+    assert probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["packages"]["sample"]["blocked_slots"] == ["base"]
+    assert not calls
+    host = WorkflowRunner.from_data_dir(tmp_path).model_host
+    assert host.complete_json("base", "", "", SCHEMA) == {"label": 7}
+
+
+@pytest.mark.parametrize("adapter", [False, True], ids=["model", "adapter"])
+def test_probe_corrupt_registered_base_blocks_environment_fallback(tmp_path, upstream, monkeypatch, adapter):
+    url, _, reply = upstream
+    monkeypatch.setenv("LILIES_MODEL_ENDPOINT", url)
+    monkeypatch.setenv("LILIES_MODEL_BACKEND", "llama_cpp")
+    reply["/health"] = {"status": "ok"}
+    runner = WorkflowRunner.from_data_dir(tmp_path)
+    model_id = "main" if adapter else "base"
+    runner.model_registry.register_model(ModelRegistration(model_id=model_id, provider_kind="mock", served_model_name="x"))
+    if adapter:
+        runner.model_registry.bind_adapter(AdapterRegistration(slot_name="base", adapter_id="patch", base_model_id=model_id,
+            blob_sha256=runner.blob_store.ingest_bytes(b"weights").sha256, expected_contract_hash="0"*64))
+    with runner.db.connect() as conn:
+        if adapter:
+            conn.execute("UPDATE registered_adapters SET adapter_metadata_json=CAST(x'FF' AS TEXT) WHERE slot_name='base'")
+        else:
+            conn.execute("UPDATE registered_models SET served_model_name=CAST(x'FF' AS TEXT) WHERE model_id='base'")
+    with pytest.raises(sqlite3.OperationalError):
+        runner.model_registry.resolve("base")
+    slot = probe_model_environment(tmp_path)["slots"]["base"]
+    assert slot["ready"] is False and slot["error"]
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_probe_lite_package_requires_all_pinned_assets(tmp_path, monkeypatch, present):
+    monkeypatch.setenv("LILIES_PACKAGES_DIR", str(tmp_path / "other"))
+    package, doc = sample(tmp_path / "packages")
+    doc["nodes"] = doc["nodes"][:1]
+    store = WorkflowRunner.from_data_dir(tmp_path).blob_store
+    first = store.ingest_bytes(b"first").sha256
+    second = store.ingest_bytes(b"second").sha256 if present else "0" * 64
+    doc["model_slots"] = [dict(slot="first", sha256=first, filename="a"), dict(slot="second", sha256=second, filename="b")]
+    (package / "manifest.json").write_text(json.dumps(doc))
+    status = probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["packages"]["sample"]
+    assert status["runnable"] == status["runnable_in_lite"] == present
+    assert status["blocked_slots"] == ([] if present else ["second"])
+    if present:
+        path = store.resolve(second)
+        path.chmod(0o600)
+        assert probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["packages"]["sample"]["blocked_slots"] == ["second"]
+        path.write_bytes(b"broken")
+        path.chmod(0o444)
+        assert probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["packages"]["sample"]["blocked_slots"] == ["second"]
+    duplicate = package.with_name("copy.lilies")
+    duplicate.mkdir()
+    (duplicate / "manifest.json").write_bytes((package / "manifest.json").read_bytes())
+    assert probe_model_environment(tmp_path, packages_dir=package.parent)["packages"] == {"sample": dict(
+        runnable=False, runnable_in_lite=False, error="ambiguous deployed package id")}
 
 
 @pytest.mark.parametrize("entry", ["api", "cli"])
@@ -379,8 +636,136 @@ def test_mock_registration_survives_restart(tmp_path, monkeypatch, entry):
         fixture.unlink()
         monkeypatch.delenv("LILIES_MOCK_RESPONSES_FILE")
     runner = WorkflowRunner.from_data_dir(data)
+    assert probe_model_environment(data, packages_dir=data / "packages")["slots"]["semantic"]["ready"] is True
     result = runner.run(RunRequest(package_dir=package, inputs={"items": []}))
     assert runner.db.checkpoints(result.run_id)["read"]["output"] == {"label": 42}
+
+
+@pytest.mark.parametrize("corruption", ["invalid_text", "blob_key"])
+def test_probe_isolates_bad_registry_rows(tmp_path, monkeypatch, corruption):
+    monkeypatch.delenv("LILIES_MOCK_RESPONSES_FILE", raising=False)
+    runner = WorkflowRunner.from_data_dir(tmp_path)
+    blob = bind(runner, ModelRegistration(model_id="main", provider_kind="mock", served_model_name="base"), "0"*64)
+    runner.model_registry.register_model(ModelRegistration(model_id="disabled", provider_kind="vllm",
+        served_model_name="other", endpoint_url="http://localhost"))
+    with runner.db.connect() as conn:
+        conn.execute("UPDATE registered_models SET endpoint_url='file:///invalid' WHERE model_id='disabled'")
+        conn.execute("UPDATE registered_adapters SET adapter_metadata_json='{' WHERE slot_name='semantic'")
+    runner.model_registry.bind_adapter(AdapterRegistration(adapter_id="good", slot_name="healthy", base_model_id="main",
+        blob_sha256=blob.sha256, expected_contract_hash="0"*64))
+    for persisted in (None, "{}", '{"prompt":{"label":1}}'):
+        with runner.db.connect() as conn:
+            conn.execute("UPDATE registered_models SET mock_responses_json=? WHERE model_id='main'", (persisted,))
+        slots = probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["slots"]
+        for name in ("disabled", "semantic"):
+            assert slots[name]["ready"] is False and slots[name]["error"]
+        assert slots["healthy"]["ready"] == slots["main"]["ready"] == bool(persisted and json.loads(persisted))
+    assert runner.model_host.complete_json("healthy", "", "prompt", SCHEMA) == {"label": 1}
+    with runner.db.connect() as conn:
+        for table, column, key, name in (("registered_models", "served_model_name", "model_id", "disabled"),
+                                         ("registered_adapters", "adapter_metadata_json", "slot_name", "semantic")):
+            if corruption == "blob_key":
+                conn.execute(f"UPDATE {table} SET {key}=? WHERE {key}=?", (b"id", name))
+            else:
+                conn.execute(f"UPDATE {table} SET {column}=CAST(x'FF' AS TEXT) WHERE {key}=?", (name,))
+    slots = probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["slots"]
+    assert slots["healthy"]["ready"] and slots["main"]["ready"]
+    json.dumps(slots)
+    for table in ("registered_models", "registered_adapters"):
+        broken, = [slot for key, slot in slots.items() if key.startswith(table + "[")]
+        assert not broken["ready"] and broken["error"]
+
+
+def test_probe_isolates_bad_package_row(tmp_path):
+    runner = WorkflowRunner.from_data_dir(tmp_path)
+    package, doc = sample(tmp_path / "packages/nested")
+    with runner.db.connect() as conn:
+        rowid = conn.execute("INSERT INTO registered_packages VALUES (CAST(x'FF' AS TEXT))").lastrowid
+        conn.execute("INSERT INTO registered_packages VALUES (?)", (str(package),))
+    doc["package_id"] = f"registered_packages_{rowid}"
+    (package / "manifest.json").write_text(json.dumps(doc))
+    packages = probe_model_environment(tmp_path, packages_dir=tmp_path / "packages")["packages"]
+    broken = packages[f"<corrupt_package_row:{rowid}>"]
+    assert broken["error"] and not broken["runnable"] and not broken["runnable_in_lite"]
+    assert packages[doc["package_id"]]["required_slots"] == ["semantic"]
+
+
+def test_probe_isolates_invalid_local_weights_and_catalog_root(tmp_path, monkeypatch):
+    runner = WorkflowRunner.from_data_dir(tmp_path)
+    digest = runner.blob_store.ingest_bytes(b"invalid safetensors").sha256
+    with runner.db.connect() as conn:
+        runner.model_registry.insert_model(conn, ModelRegistration(model_id="bad", provider_kind="local_safetensors",
+                                           served_model_name="base", base_blob_sha256=digest))
+    runner.model_registry.register_model(ModelRegistration(model_id="other", provider_kind="mock", served_model_name="ok"))
+    catalog = tmp_path / "catalog"
+    original = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path == catalog:
+            raise RuntimeError("catalog loop")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    report = probe_model_environment(tmp_path, packages_dir=catalog)
+    bad = report["slots"]["bad"]
+    assert not bad["ready"] and bad["error"] and report["slots"]["other"]["backend"] == "mock"
+    assert report["packages"] == {str(catalog): dict(error="catalog loop", runnable=False, runnable_in_lite=False)}
+
+
+def test_probe_catalog_excludes_external_package_and_manifest(tmp_path, monkeypatch):
+    catalog = tmp_path / "packages"
+    sample(catalog)
+    outside, _ = sample(tmp_path / "external")
+    link_directory(catalog / "linked.lilies", outside)
+    indirect = catalog / "indirect.lilies"
+    indirect.mkdir()
+    original = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path == indirect / "manifest.json":
+            return original(outside / "manifest.json", *args, **kwargs)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    packages = probe_model_environment(tmp_path, packages_dir=catalog)["packages"]
+    assert set(packages) == {"sample"} and packages["sample"]["required_slots"] == ["semantic"]
+
+
+def test_probe_cli_catalog_matches_api(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(Path(__file__).resolve().parents[1])
+    monkeypatch.setenv("LILIES_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LILIES_PACKAGES_DIR", "./examples")
+    status, api_report, _ = exchange(appliance_app(), "GET", "/api/v1/models/probe")
+    args = ["--data-dir", str(tmp_path), "model", "probe", "--json"]
+    assert status == 200 and main(args) == 0
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert packages == api_report["packages"] == probe_model_environment(tmp_path)["packages"]
+    assert len(packages) == 8 and all("required_slots" in p for p in packages.values())
+    catalog = tmp_path / "packages"
+    sample(catalog)
+    assert main(args + ["--packages-dir", str(catalog)]) == 0
+    assert set(json.loads(capsys.readouterr().out)["packages"]) == {"sample"}
+    monkeypatch.delenv("LILIES_PACKAGES_DIR")
+    assert set(probe_model_environment(tmp_path)["packages"]) == {"sample"}
+
+
+@pytest.mark.parametrize("operation", ["resolve", "is_dir"])
+def test_probe_isolates_catalog_entry_error(tmp_path, monkeypatch, operation):
+    catalog = tmp_path / "packages"
+    sample(catalog)
+    broken = catalog / "broken.lilies"
+    broken.mkdir()
+    original = getattr(Path, operation)
+
+    def inaccessible(path, *args, **kwargs):
+        if path == broken:
+            raise PermissionError("unreadable entry")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, operation, inaccessible)
+    packages = probe_model_environment(tmp_path, packages_dir=catalog)["packages"]
+    assert packages[str(broken)] == dict(error="unreadable entry", runnable=False, runnable_in_lite=False)
+    assert packages["sample"]["required_slots"] == ["semantic"]
 
 
 @pytest.mark.parametrize("tool_schema", [False, True])

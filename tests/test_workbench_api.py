@@ -356,6 +356,31 @@ def test_worksheet_width_includes_data_beyond_header_and_dimensions(station):
     assert form["output"]["inputs"]["table"] == [{"name": "1", "value": 9, "units": 1}]
 
 
+@pytest.mark.parametrize("has_header", [True, False])
+def test_sparse_worksheet_with_empty_xml_row(station, has_header):
+    app, _, _ = station
+    book = Workbook()
+    if has_header:
+        book.active["A1"] = "value"
+    book.active["A4"] = 7
+    original, sparse = io.BytesIO(), io.BytesIO()
+    book.save(original)
+    book.close()
+    with ZipFile(original) as source, ZipFile(sparse, "w") as target:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                assert b'<row r="4">' in data
+                data = data.replace(b'<row r="4">', b'<row r="3"/><row r="4">')
+            target.writestr(name, data)
+    code, file = upload(app, "sparse.xlsx", sparse.getvalue())
+    assert code == 200
+    key = "value" if has_header else "_unnamed_col_1"
+    expected = ([{key: None}] * 2 if has_header else []) + [{key: 7}]
+    assert file["headers"] == [key]
+    assert file["row_count"] == len(expected) and file["preview"] == expected
+
+
 REBUILT_ROWS = "[{str(k): v for k, v in row.items()} for row in reversed(rows)]"
 
 

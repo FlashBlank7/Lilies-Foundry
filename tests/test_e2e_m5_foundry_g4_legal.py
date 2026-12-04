@@ -28,7 +28,7 @@ from test_workbench_api import exchange, upload
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "examples" / "g4-legal.lilies"
-ASSERTION = PACKAGE / "steps" / "assert_candidate.py"
+ASSERTION = PACKAGE / "tests" / "assert_candidate.py"
 STEP = "llm_review"
 FIELDS = ("clause_id", "contract_type", "clause_text", "statutes")
 PARAMS = {"strict_citation_check": True}
@@ -363,6 +363,8 @@ def test_distill_bundle_import_and_run_blind_offline(split, tmp_path, monkeypatc
     assert (data / "blobs" / "sha256" / digest).read_bytes() == (bundle / "blobs" / "sha256" / digest).read_bytes()
     app = create_app(data, SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV), packages_dir=packages)
     installed_adapter, = _api(app, "GET", "/api/v1/models")["adapters"]
+    probe = _api(app, "GET", "/api/v1/models/probe")
+    assert probe["slots"][slot]["ready"] and probe["packages"][package.stem]["blocked_slots"] == []
     assert installed_adapter["slot_name"] == slot and installed_adapter["blob_sha256"] == digest
     assert installed_adapter["expected_contract_hash"] == contract_hash
     health = _api(app, "GET", HEALTH)["nodes"][STEP]
@@ -447,3 +449,39 @@ def test_valid_reference_responses_and_blank_text():
         for status in ("no_risk_found", "risk_found"):
             assert assertion({"statutes": [], "clause_text": blank}, _review(status, "test")) == (
                 False, "malformed_clause_text")
+
+BLIND_FIXTURES = ROOT / "tests/fixtures/g4_legal_distill"
+TRAINING_ASSERTION = BLIND_FIXTURES / "assert_legal_candidate.py"
+RESULT_ARCHIVE = Path(os.getenv("LILIES_DISTILL_RESULT", "F:/CodexData/tmp/lilies_colab_distill_result.tar.gz"))
+BASE_CONFIG = Path(os.getenv("LILIES_BASE_CONFIG", "G:/CodeField/.hf-models/Qwen2.5-1.5B-Instruct"))
+
+
+def archive_replay(metrics):
+    rows = [json.loads(line) for line in (BLIND_FIXTURES / "clauses_blind_eval.jsonl").read_text("utf8").splitlines()]
+    stage = metrics["evaluations"]["dpo_lora_1.5b"]
+    answers = {r["id"]: r["output"] for r in stage["rows"]}
+    gold = {r["input_row"]["clause_id"]: r["metadata"] for r in rows}
+    assert len(gold) == len(rows) == len(answers) == 24
+    def reply(payload):
+        row = json.loads(payload["messages"][-1]["content"])["row"]
+        answer = answers[row["clause_id"]]
+        return json.dumps(answer) if isinstance(answer, dict) else answer
+    return {"clauses": [r["input_row"] for r in rows]}, gold, reply
+
+
+def assert_replay_result(app, run, gold):
+    assert run["status"] == "completed" and run["summary"]["conservation_passed"]
+    assert (run["summary"]["passed_count"], run["summary"]["quarantined_count"]) == (20, 4)
+    artifact, = run["artifacts"]
+    url = f"{RUNS}/{run['run_id']}"
+    status, raw, _ = exchange(app, "GET", url + f"/artifacts/{artifact['id']}/download")
+    assert status == 200 and hashlib.sha256(raw).hexdigest() == artifact["sha256"]
+    report = json.loads(raw)["rows"]
+    assert len(report) == len(gold) == 24
+    blocked = {row["raw_row"]["clause_id"] for row in _api(app, "GET", url + "/quarantine")}
+    assert len(blocked) == 4
+    # An independent, evaluation-only workflow compares completed answers to held-out labels.
+    # It receives the gold only after the original run is complete.
+    return [dict(row_id=row["clause_id"], actual=row["review"], expected={
+        k: gold[row["clause_id"]][k] for k in ("status", "risk_level", "article_ids")},
+        blocked=row["clause_id"] in blocked) for row in report]

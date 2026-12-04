@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import fnmatch
 import hashlib
 import json
 import os
@@ -10,16 +11,18 @@ import stat
 import tarfile
 import tempfile
 from contextlib import closing, nullcontext
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from lilies.cas import BlobStore, canonical_contract_hash, validate_sha256
-from lilies.db import Database, _decode
+from lilies.db import Database
+from lilies.environment import canonical
 from lilies.manifest import NodeType, WorkflowManifest, load_package
 from lilies.model_host import (AdapterRegistration, Digest, MockModelRegistration, ModelRegistration,
-                               ModelRegistry, Name, _json_value, load_adapter_weights, load_projection_base)
+                               ModelRegistry, Name, _adapter_base_name, _base_model_paths, _json_value, _read_registration,
+                               load_adapter_weights, load_projection_base, publish_gguf, verify_gguf)
 
 
 def _read(path):
@@ -46,18 +49,50 @@ def _digest(path):
     return h.hexdigest()
 
 
-def _files(root):
+class FoundryCompileError(ValueError):
+    pass
+
+
+def _portable_relpath(name, seen):
+    path = PurePosixPath(name)
+    if (not path.parts or path.is_absolute() or path.as_posix() != name
+            or any(p in (".", "..") or p.endswith((".", " ")) or PureWindowsPath(p).is_reserved()
+                   or any(c in '<>:"\\|?*' or ord(c) < 32 for c in p) for p in path.parts)):
+        raise FoundryCompileError("unsafe package path: " + name)
+    folded = name.casefold()
+    if folded in seen:
+        raise FoundryCompileError("duplicate or case-colliding package path: " + name)
+    seen.add(folded)
+    return path.parts
+
+
+def _files(root, *, runtime_only=False):
     """Enumerate without following directory links, including Windows junctions."""
     _regular(root)
     files = {}
+    seen = set()
     pending = [root]
     while pending:
         for path in pending.pop().iterdir():
+            rel = path.relative_to(root)
+            parts = rel.parts
+            if runtime_only:
+                if (parts[0] not in ("steps", "prompts") and parts != ("manifest.json",)
+                        or path.name.startswith(".") or path.name == "__pycache__" or path.suffix in (".pyc", ".pyo")):
+                    _regular(path)
+                    continue
+            _portable_relpath(rel.as_posix(), seen)
             _regular(path)
             if path.is_dir():
                 pending.append(path)
-            else:
-                files[path.relative_to(root).as_posix()] = _digest(path)
+                continue
+            if runtime_only:
+                if len(parts) == 1 and parts != ("manifest.json",):
+                    continue
+                if parts[0] == "steps" and any(fnmatch.fnmatchcase(path.name.lower(), pattern)
+                        for pattern in ("test_*.py", "*_test.py", "assert_*.py")):
+                    raise FoundryCompileError("development script under steps: " + path.name)
+            files[rel.as_posix()] = _digest(path)
     return files
 
 
@@ -86,19 +121,84 @@ def _package_name(name):
 
 def _inspect_package(root):
     _package_name(root.name)
-    files = _files(root)
+    files = _files(root, runtime_only=True)
     package = load_package(root)
     if files.get("manifest.json") != package.manifest_sha256:
         raise ValueError("manifest changed during validation")
     _read(root / "manifest.json")  # Reject duplicate JSON members, including inside node configs.
     hashes = {}
     for node in package.manifest.nodes:
+        if node.type == NodeType.python_step and (root / node.config["script"]).relative_to(root).as_posix() not in files:
+            raise FoundryCompileError("step script is outside the delivery inventory")
         if node.type == NodeType.llm_step:
             cfg = node.config
-            if cfg["prompt_template"] and not (root / cfg["prompt_template"]).is_file():
+            if cfg["prompt_template"] and (root / cfg["prompt_template"]).relative_to(root).as_posix() not in files:
                 raise ValueError("missing prompt template")
             hashes[node.id] = canonical_contract_hash(cfg["context_policy"], [], cfg["output_schema"])
     return package, hashes, files
+
+
+_SUPPORTED_SCHEMA_KEYS = frozenset({
+    "$schema", "title", "description", "default", "type", "properties", "required", "additionalProperties",
+    "items", "maxItems", "minItems", "uniqueItems", "enum", "const", "minLength", "maxLength", "pattern",
+    "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+})
+
+
+def check_llm_step_narrowness(manifest):
+    """Inspect ordinary schema properties and items without expanding references."""
+    warnings = []
+    partial = False
+
+    def visit(node_id, schema, pointer, depth):
+        nonlocal partial
+        if not isinstance(schema, dict):
+            return
+        partial |= (not schema.keys() <= _SUPPORTED_SCHEMA_KEYS or schema.get("additionalProperties") not in (None, False)
+                    or "items" in schema and not isinstance(schema["items"], dict))
+        types = schema.get("type", [])
+        types = types if isinstance(types, list) else [types]
+        array_capable = "type" not in schema or "array" in types
+        object_capable = "type" not in schema or "object" in types
+        props = schema.get("properties") if object_capable else None
+        is_object = object_capable and (not pointer or "object" in types or bool(schema.keys() & {"properties", "additionalProperties", "required"}))
+        object_depth = depth + int(is_object)
+        item = schema.get("items", {})
+        allows_objects = item is True
+        if isinstance(item, dict) and ("type" in item or item.keys() <= _SUPPORTED_SCHEMA_KEYS):
+            item_types = item.get("type", ["object"])
+            allows_objects = item_types == "object" or isinstance(item_types, list) and "object" in item_types
+            if isinstance(item.get("enum"), list):
+                allows_objects &= any(isinstance(value, dict) for value in item["enum"])
+            if "const" in item:
+                allows_objects &= isinstance(item["const"], dict)
+        bound = schema.get("maxItems")
+        bounded = (isinstance(bound, int) and not isinstance(bound, bool)
+                   or isinstance(bound, float) and bound.is_integer()) and bound >= 0
+        unbounded = (array_capable and ("array" in types or schema.keys() & {"items", "minItems", "uniqueItems"}) and allows_objects
+                     and not bounded and not {"enum", "const"}.intersection(schema))
+        if (not pointer and isinstance(props, dict) and len(props) > 6) or (object_depth > 2 and is_object) or unbounded:
+            warnings.append(dict(node_id=node_id, json_pointer=pointer, code="NARROW_OUTPUT_SCHEMA"))
+        if ("number" in types or "integer" in types) and not {"enum", "const"}.intersection(schema):
+            warnings.append(dict(node_id=node_id, json_pointer=pointer, code="MOVE_NUMERIC_CALC_TO_PYTHON_STEP"))
+        if isinstance(props, dict):
+            for name, child in props.items():
+                visit(node_id, child, pointer + "/properties/" + name.replace("~", "~0").replace("/", "~1"), object_depth)
+        if object_capable:
+            visit(node_id, schema.get("additionalProperties"), f"{pointer}/additionalProperties", object_depth)
+        if array_capable:
+            visit(node_id, schema.get("items"), f"{pointer}/items", depth)
+        if array_capable and isinstance(schema.get("prefixItems"), list):
+            for index, child in enumerate(schema["prefixItems"]):
+                visit(node_id, child, f"{pointer}/prefixItems/{index}", depth)
+
+    if isinstance(manifest, WorkflowManifest):
+        manifest = manifest.model_dump()
+    for node in manifest["nodes"]:
+        if node["type"] == NodeType.llm_step:
+            visit(node["id"], node["config"]["output_schema"], "", 0)
+    return dict(schema_warnings=sorted(warnings, key=lambda w: (w["node_id"], w["json_pointer"], w["code"])),
+                analysis_partial=partial)
 
 
 def compile_or_validate_package(package_dir: Path, sample_csv_or_xlsx: Optional[Path] = None,
@@ -113,7 +213,10 @@ def compile_or_validate_package(package_dir: Path, sample_csv_or_xlsx: Optional[
         validate_sha256(digest)
         slot = next((entry for entry in raw.get("model_slots", []) if entry["slot"] == slot_name), None)
         if slot is None:
-            raise ValueError("unknown model slot")
+            if not any(n.type == NodeType.llm_step and n.config["model_slot"] == slot_name for n in package.manifest.nodes):
+                raise ValueError("unknown model slot")
+            slot = dict(slot=slot_name, filename="adapter_model.safetensors")
+            raw.setdefault("model_slots", []).append(slot)
         slot["sha256"] = digest
         WorkflowManifest.model_validate(raw)
         with tempfile.NamedTemporaryFile(dir=root, delete=False) as f:
@@ -127,7 +230,7 @@ def compile_or_validate_package(package_dir: Path, sample_csv_or_xlsx: Optional[
     return dict(package_id=package.manifest.package_id, version=package.manifest.version,
                 package_name=root.name, manifest_sha256=package.manifest_sha256,
                 nodes=[n.id for n in package.manifest.topological_order()], llm_contract_hashes=hashes,
-                sample_headers=sample)
+                sample_headers=sample, **check_llm_step_narrowness(package.manifest))
 
 
 class _Binding(BaseModel):
@@ -144,11 +247,8 @@ class _Binding(BaseModel):
         metadata = dict(self.adapter_metadata or {})
         if metadata.setdefault("base_model_path", self.base_model_path) != self.base_model_path:
             raise ValueError("inconsistent adapter base_model_path")
-        if "adapter_config" in metadata:
-            config = metadata["adapter_config"]
-            if (not isinstance(config, dict)
-                    or config.get("base_model_name_or_path", self.base_model_path) != self.base_model_path):
-                raise ValueError("adapter config differs from base_model_path")
+        if not isinstance(metadata.get("adapter_config", {}), dict):
+            raise ValueError("expected an adapter config object")
         return AdapterRegistration(adapter_id=self.adapter_id or self.slot_name, slot_name=self.slot_name,
                                    base_model_id=self.base_model_id or base_id, blob_sha256=self.blob_sha256,
                                    expected_contract_hash=self.expected_contract_hash, adapter_metadata=metadata)
@@ -198,6 +298,8 @@ def _bundle_contract(root, bindings):
     package, hashes, files = _inspect_package(root)
     manifest = package.manifest
     slots = {entry.slot: entry.sha256 for entry in manifest.model_slots}
+    if _files(root) != files:
+        raise FoundryCompileError("unexpected file in delivery package")
     archive_digest = _archive_hash(root)
     required = {*slots.values(), archive_digest}
     seen_ids, seen_slots = set(), set()
@@ -207,22 +309,27 @@ def _bundle_contract(root, bindings):
             raise ValueError("duplicate adapter binding")
         seen_ids.add(registration.adapter_id)
         seen_slots.add(binding.slot_name)
+        if slots.get(binding.slot_name) != binding.blob_sha256:
+            raise FoundryCompileError(f"model_slots must pin the adapter digest for {binding.slot_name}")
         pins = {hashes[n.id] for n in manifest.nodes
                 if n.type == NodeType.llm_step and n.config["model_slot"] == binding.slot_name}
         if pins != {binding.expected_contract_hash}:
             raise ValueError("adapter contract differs from package slot")
-        if slots.get(binding.slot_name, binding.blob_sha256) != binding.blob_sha256:
-            raise ValueError("adapter digest differs from package slot")
-        required.add(binding.blob_sha256)
-        config = (binding.adapter_metadata or {}).get("adapter_config", {})
+        metadata = binding.adapter_metadata or {}
+        if "gguf_sha256" in metadata:
+            required.add(validate_sha256(metadata["gguf_sha256"]))
+        config = metadata.get("adapter_config", {})
         if "base_blob_sha256" in config:
             required.add(validate_sha256(config["base_blob_sha256"]))
-    missing = {node.config["model_slot"] for node in manifest.nodes if node.type == NodeType.llm_step}
-    missing = (missing & slots.keys()) - seen_slots
+    llm_slots = {n.config["model_slot"] for n in manifest.nodes if n.type == NodeType.llm_step}
+    unbound = (llm_slots & slots.keys()) - seen_slots
+    missing = sorted(unbound - {"base"})
     if missing:
-        raise ValueError("missing adapter registrations for pinned slots: " + ", ".join(sorted(missing)))
-    return _Bundle(package_name=root.name, manifest_sha256=package.manifest_sha256,
-                   package_archive_sha256=archive_digest, package_files=files, blobs=sorted(required), adapter_registrations=bindings)
+        raise FoundryCompileError("missing adapter registrations for pinned slots: " + ", ".join(missing))
+    contract = _Bundle(package_name=root.name, manifest_sha256=package.manifest_sha256,
+                       package_archive_sha256=archive_digest, package_files=files, blobs=sorted(required),
+                       adapter_registrations=bindings)
+    return contract, slots["base"] if "base" in unbound else None
 
 
 def _publish(staged, destination):
@@ -237,18 +344,23 @@ def export_offline_bundle(package_dir: Path, source_data_dir: Path, bundle_dir: 
     dest = Path(bundle_dir).resolve()
     if dest.is_relative_to(root.resolve()) or root.resolve().is_relative_to(dest):
         raise ValueError("bundle overlaps package")
-    if dest.exists() and any(dest.iterdir()):
+    single_file = dest.suffix == ".tar" and not dest.is_dir()
+    if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
         raise ValueError("bundle destination must be empty")
     if adapter_registrations is not None and not isinstance(adapter_registrations, list):
         raise ValueError("expected an array of adapter registrations")
     bindings = [_Binding.model_validate(item) for item in (adapter_registrations or [])]
-    contract = _bundle_contract(root, bindings)
+    _, _, runtime_files = _inspect_package(root)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         staged = Path(temp) / "bundle"
         copy = staged / "package" / root.name
-        shutil.copytree(root, copy, symlinks=True)
-        if _files(copy) != contract.package_files:
+        for name in runtime_files:
+            target = copy / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, target, follow_symlinks=False)
+        contract, _ = _bundle_contract(copy, bindings)
+        if contract.package_files != runtime_files:
             raise ValueError("package changed during export")
         store = BlobStore(staged)
         archive_path = Path(temp) / "package.tar"
@@ -256,73 +368,94 @@ def export_offline_bundle(package_dir: Path, source_data_dir: Path, bundle_dir: 
             _archive(copy, stream)
         store.ingest_file(archive_path, contract.package_archive_sha256)
         source = BlobStore(source_data_dir, create=False)
+        for binding in bindings:
+            metadata = binding.adapter_metadata or {}
+            if "gguf_sha256" in metadata:
+                verify_gguf(source.resolve(metadata["gguf_sha256"]))
         for digest in contract.blobs:
             if digest != contract.package_archive_sha256:
                 store.ingest_file(source.resolve(digest), digest)
         result = contract.model_dump(exclude_none=True)
         _write(staged / "bundle_manifest.json", result)
-        _publish(staged, dest)
+        if single_file:
+            packed = Path(temp) / "delivery.tar"
+            with packed.open("xb") as stream:
+                _archive(staged, stream)
+            packed.chmod(0o444)
+            if os.name == "nt":
+                packed.rename(dest)
+            else:
+                os.link(packed, dest)
+        else:
+            _publish(staged, dest)
     return result
 
 
-def _binding_plan(conn, base, bindings):
+def _binding_plan(conn, base, bindings, pinned_base_sha256):
     models, adapters = {}, {}
     if conn is not None and conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='registered_models'").fetchone():
         for row in conn.execute("SELECT * FROM registered_models"):
-            data = _decode(row)
-            data.pop("created_at")
-            cls = MockModelRegistration if data.get("mock_responses") is not None else ModelRegistration
-            if cls is ModelRegistration:
-                data.pop("mock_responses", None)
-            models[data["model_id"]] = cls.model_validate(data)
+            models[row["model_id"]] = _read_registration(row, ModelRegistration)
         for row in conn.execute("SELECT * FROM registered_adapters"):
-            data = _decode(row)
-            data.pop("created_at")
-            adapters[data["slot_name"]] = AdapterRegistration.model_validate(data)
+            adapters[row["slot_name"]] = _read_registration(row, AdapterRegistration)
     ids = {a.adapter_id for a in adapters.values()}
     add_base = base is not None and base.model_id not in models
     if base is not None:
         if base.model_id in adapters:
             raise ValueError("base model conflicts with an adapter slot")
-        if not add_base and models[base.model_id] != base:
+        if not add_base and canonical(models[base.model_id].model_dump()) != canonical(base.model_dump()):
             raise ValueError("different base model already installed")
         models[base.model_id] = base
-    pending, resolved = [], {}
+    if pinned_base_sha256 is not None:
+        target = models.get("base")
+        if target is None or target.base_blob_sha256 != pinned_base_sha256 or "base" in adapters:
+            raise ValueError("pinned base slot requires a registered base with matching base_blob_sha256")
+    pending, updates, resolved = [], [], {}
     for binding in bindings:
-        base_id = base.model_id if base else binding.base_model_path
-        if not binding.base_model_id and base is None and base_id not in models:
-            if binding.slot_name in adapters:
-                base_id = adapters[binding.slot_name].base_model_id
-            else:
-                matches = [m.model_id for m in models.values() if m.served_model_name == base_id]
-                if len(matches) == 1:
-                    base_id = matches[0]
+        config = (binding.adapter_metadata or {}).get("adapter_config", {})
+        base_paths = (binding.base_model_path, _adapter_base_name(config, binding.base_model_path))
+        if binding.base_model_id:
+            base_id = binding.base_model_id
+        elif binding.slot_name in adapters:
+            base_id = adapters[binding.slot_name].base_model_id
+        elif base is not None:
+            base_id = base.model_id
+        else:
+            matches = [m.model_id for m in models.values() if m.provider_kind == "local_safetensors"
+                       and m.base_blob_sha256 == config.get("base_blob_sha256")]
+            if not matches:
+                matches = [m.model_id for m in models.values() if m.provider_kind != "local_safetensors"
+                           and all(name in _base_model_paths(m) for name in base_paths)]
+            if len(matches) != 1:
+                raise ValueError("adapter requires a unique registered base")
+            base_id = matches[0]
         adapter = binding.registration(base_id)
         if adapter.slot_name in models or adapter.base_model_id not in models:
             raise ValueError("adapter requires a distinct slot and registered base")
         model = models[adapter.base_model_id]
-        config = (adapter.adapter_metadata or {}).get("adapter_config", {})
         if model.provider_kind == "local_safetensors":
             if config.get("base_blob_sha256") != model.base_blob_sha256:
                 raise ValueError("adapter and registered base digests differ")
-        elif "base_model_name_or_path" in config:
-            base_paths = {model.served_model_name}
-            if model.provider_kind == "vllm" and os.getenv("LILIES_VLLM_ADAPTER_DIR"):
-                base_paths.add(os.getenv("LILIES_VLLM_BASE_MODEL_PATH", model.served_model_name))
-            if binding.base_model_path not in base_paths:
-                raise ValueError("adapter and registered base model paths differ")
+        elif any(name not in _base_model_paths(model) for name in base_paths):
+            raise ValueError("adapter and registered base model paths differ")
         resolved[binding.slot_name] = model
         if model.served_model_name == adapter.adapter_id:
             raise ValueError("adapter conflicts with served model name")
         if adapter.slot_name in adapters:
-            if adapters[adapter.slot_name] != adapter:
-                raise ValueError("different adapter already installed")
+            old = adapters[adapter.slot_name]
+            if canonical(old.model_dump()) != canonical(adapter.model_dump()):
+                without_gguf = dict(adapter.adapter_metadata or {})
+                if (without_gguf.pop("gguf_sha256", None) is None or "gguf_sha256" in (old.adapter_metadata or {})
+                        or canonical(adapter.model_copy(update={"adapter_metadata": without_gguf}).model_dump())
+                        != canonical(old.model_dump())):
+                    raise ValueError("different adapter already installed")
+                updates.append((adapter, old))
         elif adapter.adapter_id in ids:
             raise ValueError("adapter identifier already installed")
         else:
             pending.append(adapter)
-    return add_base, pending, resolved
+    return add_base, pending, updates, resolved
 
 
 def _freeze_package(root):
@@ -340,10 +473,35 @@ class _InstallSchema(Database):
         return nullcontext(self.connection)
 
 
+def _unpack_delivery(source, destination):
+    """Extract only ordinary, portable paths into a private empty directory."""
+    seen = set()
+    with tarfile.open(source, "r|") as archive:
+        for entry in archive:
+            name = entry.name
+            parts = _portable_relpath(name, seen)
+            if parts[0] != "bundle" or not (entry.isdir() or entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE)):
+                raise ValueError("unsafe or duplicate delivery archive entry")
+            if len(parts) > 1 and parts[1] not in ("bundle_manifest.json", "blobs", "package"):
+                raise ValueError("unexpected delivery archive entry")
+            path = destination.joinpath(*parts)
+            if entry.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(entry) as stream, path.open("xb") as out:
+                    shutil.copyfileobj(stream, out)
+    return destination / "bundle"
+
+
 def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_packages_dir: Path,
                           base_model_config: Optional[dict] = None) -> dict:
     root = Path(bundle_dir)
     _regular(root)
+    if root.is_file():
+        with tempfile.TemporaryDirectory() as temp:
+            unpacked = _unpack_delivery(root, Path(temp))
+            return import_offline_bundle(unpacked, appliance_data_dir, appliance_packages_dir, base_model_config)
     index = root / "bundle_manifest.json"
     _regular(index)
     manifest = _Bundle.model_validate(_read(index))
@@ -352,7 +510,8 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
     package = parent / _package_name(manifest.package_name)
     if list(parent.iterdir()) != [package]:
         raise ValueError("unexpected package entries")
-    if _bundle_contract(package, manifest.adapter_registrations) != manifest:
+    contract, pinned_base_sha256 = _bundle_contract(package, manifest.adapter_registrations)
+    if contract != manifest:
         raise ValueError("bundle package or digest inventory changed")
     _regular(root / "blobs")
     blobs = root / "blobs" / "sha256"
@@ -371,9 +530,9 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
     store = BlobStore(appliance_data_dir, create=False)
     if db.db_path.exists():
         with db.connect(read_only=True) as conn:
-            _, _, models = _binding_plan(conn, base, manifest.adapter_registrations)
+            _, _, _, models = _binding_plan(conn, base, manifest.adapter_registrations, pinned_base_sha256)
     else:
-        _, _, models = _binding_plan(None, base, manifest.adapter_registrations)
+        _, _, _, models = _binding_plan(None, base, manifest.adapter_registrations, pinned_base_sha256)
 
     def asset(digest):
         return blobs / digest if digest in manifest.blobs else store.resolve(digest)
@@ -390,6 +549,9 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
         config = (binding.adapter_metadata or {}).get("adapter_config")
         dimension = None
         model = models[binding.slot_name]
+        metadata = binding.adapter_metadata or {}
+        if model.provider_kind == "llama_cpp" or "gguf_sha256" in metadata:
+            verify_gguf(blobs / validate_sha256(metadata.get("gguf_sha256")))
         if model.base_blob_sha256:
             asset(model.base_blob_sha256)
         if model.provider_kind == "local_safetensors":
@@ -420,7 +582,7 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
         with closing(sqlite3.connect(str(db.db_path) + ".install.lock", timeout=30)) as lock, db.connect() as conn:
             lock.execute("BEGIN IMMEDIATE")
             _InstallSchema(conn).init_schema()  # Acquires BEGIN IMMEDIATE.
-            add_base, pending, _ = _binding_plan(conn, base, manifest.adapter_registrations)
+            add_base, pending, updates, models = _binding_plan(conn, base, manifest.adapter_registrations, pinned_base_sha256)
             check_destination()
             publish = not destination.exists()
             try:
@@ -434,11 +596,20 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
                     ModelRegistry.insert_model(conn, base)
                 for adapter in pending:
                     ModelRegistry.insert_adapter(conn, adapter)
+                for new, old in updates:
+                    conn.execute("UPDATE registered_adapters SET adapter_metadata_json=? WHERE slot_name=?",
+                                 (json.dumps(new.adapter_metadata), new.slot_name))
+                for binding in manifest.adapter_registrations:
+                    model = models[binding.slot_name]
+                    publish_gguf(store, binding.registration(model.model_id), model.provider_kind)
                 if conn.execute("PRAGMA foreign_key_check").fetchone():
                     raise ValueError("invalid model binding references")
                 conn.commit()
             except BaseException:
                 for path in created:
+                    # A published content-addressed link must retain its immutable CAS source.
+                    if (store.directory.parent / "llamacpp" / (path.name + ".gguf")).exists():
+                        continue
                     path.chmod(0o600)
                     path.unlink()
                 raise
@@ -449,6 +620,9 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
                     conn.execute("BEGIN IMMEDIATE")
                     conn.executemany("DELETE FROM registered_adapters WHERE adapter_id=?",
                                      [(adapter.adapter_id,) for adapter in pending])
+                    for new, old in updates:
+                        conn.execute("UPDATE registered_adapters SET adapter_metadata_json=? WHERE slot_name=?",
+                                     (json.dumps(old.adapter_metadata), old.slot_name))
                     if add_base:
                         conn.execute("DELETE FROM registered_models WHERE model_id=? AND NOT EXISTS "
                                      "(SELECT 1 FROM registered_adapters WHERE base_model_id=?)",

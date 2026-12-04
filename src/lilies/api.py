@@ -27,7 +27,7 @@ from .cas import BlobIntegrityError, BlobRecord
 from .copilot import ChatRequest, OperatorCopilot
 from .environment import ConnectorBinding, CopilotPolicy
 from .manifest import ResumeIntegrityError, load_package
-from .model_host import AdapterRegistration, MockModelRegistration, ModelRegistration, ModelUnavailableError
+from .model_host import AdapterRegistration, MockModelRegistration, ModelRegistration, ModelUnavailableError, probe_model_environment
 from .runner import (ResumeConflictError, RunPayload, RunRequest, RunResult, WorkflowRunner,
                      _STORED_UNMAPPED_SOURCE_INDEX, _output_directory, inspect_input, package_summary)
 from .sandbox import SandboxConfig, SandboxUnavailableError
@@ -357,6 +357,10 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
                 raise
             detail = {"run_id": exc.run_id, "error": str(exc)} if hasattr(exc, "run_id") else str(exc)
             raise HTTPException(status, detail) from exc
+
+    @app.get("/api/v1/models/probe")
+    def models_probe():
+        return probe_model_environment(data_dir, packages_dir=packages_dir)
 
     @app.get("/api/v1/models")
     def models():

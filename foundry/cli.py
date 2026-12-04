@@ -15,7 +15,8 @@ if __name__ == "__main__":
 from lilies.model_host import _json_value
 
 from .compiler import compile_or_validate_package, export_offline_bundle, import_offline_bundle
-from .distill import (load_training_jsonl, select_step, synthesize_candidates, train_lora_adapter,
+from .distill import (export_hf_distill_bundle, ingest_hf_distill_result, load_training_jsonl,
+                      distill_package, synthesize_candidates,
                       validate_teacher_provenance)
 
 
@@ -30,13 +31,16 @@ def _parser():
     build = sub.add_parser("build", help="validate a package and optionally pin a declared model slot")
     build.add_argument("package", type=Path)
     build.add_argument("--sample", type=Path)
-    build.add_argument("--update-model-slot", nargs=2, metavar=("SLOT", "SHA256"))
+    build.add_argument("--update-model-slot", nargs=2, metavar=("SLOT", "SHA256"),
+                       help="pin a declared asset or a workflow LLM slot to its primary CAS digest")
     train = sub.add_parser("distill", help="filter candidates and train a CPU projection adapter")
     train.add_argument("package", type=Path)
     train.add_argument("--step")
     source = train.add_mutually_exclusive_group(required=True)
     source.add_argument("--candidates", type=Path, help="JSONL with per-record teacher provenance")
     source.add_argument("--rows", type=Path, help="JSONL of input objects for a teacher endpoint")
+    source.add_argument("--result", type=Path, help="verify a trained PEFT result instead of training a projection")
+    train.add_argument("--base-model-dir", type=Path, help="base config for PEFT to GGUF conversion")
     train.add_argument("--teacher-provider")
     train.add_argument("--teacher-model")
     train.add_argument("--endpoint-url")
@@ -60,10 +64,31 @@ def _parser():
     install.add_argument("--data-dir", type=Path, required=True)
     install.add_argument("--packages-dir", type=Path, required=True)
     install.add_argument("--base-model-config", type=Path, help="JSON model registration")
+    export = sub.add_parser("export-hf-distill-bundle", help="prepare a transformer training bundle")
+    export.add_argument("package", type=Path)
+    export.add_argument("--step")
+    export.add_argument("--train-rows", type=Path, required=True)
+    export.add_argument("--eval-rows", type=Path, required=True)
+    export.add_argument("--assertion-script", type=Path, required=True)
+    export.add_argument("--out", type=Path, required=True)
+    ingest = sub.add_parser("ingest-hf-distill-result", help="verify and ingest transformer training artifacts")
+    ingest.add_argument("package", type=Path)
+    ingest.add_argument("result", type=Path)
+    ingest.add_argument("--step")
+    ingest.add_argument("--adapter-choice", choices=("sft", "dpo", "orpo"), default="dpo")
+    ingest.add_argument("--assertion-script", type=Path, required=True)
+    ingest.add_argument("--data-dir", type=Path, required=True)
+    ingest.add_argument("--output-dir", type=Path, required=True)
+    ingest.add_argument("--base-model-dir", type=Path, help="base config directory for GGUF export")
+    ingest.add_argument("--update-slot", help="create or update the selected LLM slot pin on the package copy")
     return parser
 
 
 def _distill(args):
+    if args.result:
+        return distill_package(args.package, None, args.output_dir, args.data_dir, step_id=args.step,
+                               base_model_dir=args.base_model_dir, result_archive_or_dir=args.result,
+                               assertion_script=args.assertion_script, objective=args.objective)
     if args.rows or args.teacher_provider is not None or args.teacher_model is not None:
         validate_teacher_provenance(args.teacher_provider, args.teacher_model)
     if args.candidates:
@@ -76,9 +101,8 @@ def _distill(args):
             candidates = synthesize_candidates(args.package, (_json_value(s) for s in stream if s.strip()),
                                                args.teacher_provider, args.teacher_model, args.endpoint_url,
                                                step_id=args.step, api_key=key)
-    config = select_step(args.package, args.step)
-    return train_lora_adapter(candidates, config.model_dump(), args.output_dir, args.data_dir,
-                              objective=args.objective, rank=args.rank, dimension=args.dimension, steps=args.steps,
+    return distill_package(args.package, candidates, args.output_dir, args.data_dir, step_id=args.step,
+                              base_model_dir=args.base_model_dir, objective=args.objective, rank=args.rank, dimension=args.dimension, steps=args.steps,
                               seed=args.seed, assertion_script=args.assertion_script,
                               base_model_name_or_path=args.base_model_name_or_path)
 
@@ -91,6 +115,15 @@ def main(argv=None):
         elif args.command == "distill":
             with redirect_stdout(sys.stderr):
                 result = _distill(args)
+        elif args.command == "export-hf-distill-bundle":
+            bundle = export_hf_distill_bundle(args.package, args.train_rows, args.eval_rows,
+                                             args.assertion_script, args.out, step_id=args.step)
+            result = {key: bundle[key] for key in ("bundle_sha256", "expected_contract_hash")}
+        elif args.command == "ingest-hf-distill-result":
+            result = ingest_hf_distill_result(args.package, args.result, args.assertion_script, args.data_dir,
+                                              args.output_dir, adapter_choice=args.adapter_choice,
+                                              step_id=args.step, update_slot=args.update_slot,
+                                              base_model_dir=args.base_model_dir)
         elif args.command == "bundle":
             bindings = _json_value(args.adapter_registrations.read_bytes()) if args.adapter_registrations else []
             if not isinstance(bindings, list):

@@ -190,7 +190,9 @@ class OperatorCopilot:
                   "Return reply and suggested_actions; request one tool_call only if needed. "
                   + canonical({"tools": contracts, "output_schema": schema}))
         for _ in range(self.max_rounds):
-            output = self.host.complete_json(model, system, canonical(history), schema)
+            output = self.host.complete_json(model, system, canonical(history), schema,
+                                             context_policy=COPILOT_CONTEXT_POLICY, tool_contracts=contracts,
+                                             enforce_contract_hash=health.expected_hash is not None)
             call = output.get("tool_call")
             if call is None:
                 return answer(output["reply"], output["suggested_actions"])

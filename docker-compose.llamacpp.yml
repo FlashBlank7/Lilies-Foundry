@@ -1,0 +1,10 @@
+services:
+  llama-server:
+    image: ghcr.io/ggml-org/llama.cpp:server-b12949@sha256:df64ba4823d816624f4e14e6e79da6d1f876925905a7a4fb72a1ec868d5b5959
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - "${LILIES_BASE_GGUF:?set base GGUF file}:/models/base.gguf:ro"
+      - "${LILIES_HOME:-./.lilies_home}/blobs/llamacpp:/models/loras:ro"
+    command: ["--host", "0.0.0.0", "--port", "8080", "--model", "/models/base.gguf",
+              "--lora-init-without-apply", "--lora", "/models/loras/${LILIES_GGUF_SHA256:?set adapter digest}.gguf"]

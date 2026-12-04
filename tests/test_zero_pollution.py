@@ -23,7 +23,8 @@ def appliance_files():
 
 def test_no_business_terms_in_either_toolchain():
     violations = []
-    for path in [*appliance_files(), *(ROOT / "foundry").rglob("*.py")]:
+    sources = [*appliance_files(), *(ROOT / "foundry").rglob("*.py"), *(ROOT / "foundry/skills").rglob("*.md")]
+    for path in sources:
         relative = path.relative_to(ROOT).as_posix()
         haystack = relative.encode("utf-8").lower() + b"\n" + path.read_bytes().lower()
         for term in FORBIDDEN_TERMS:
@@ -45,6 +46,20 @@ def test_appliance_excludes_internal_toolchain():
             if symbol in name or symbol in content:
                 violations.append(f"{relative}: {symbol.decode('ascii')}")
     assert not violations, "\n".join(violations)
+
+
+def test_no_benchmark_identifiers_in_toolchains():
+    terms = (b"raw_student_1_5b", b"sft_lora_1_5b", b"dpo_lora_1_5b", b"teacher_blind_eval",
+             b"clauses_train", b"clauses_blind_eval", b"g4_legal")
+    files = (p for p in (ROOT / "foundry").rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    for path in (*appliance_files(), *files):
+        relative = path.relative_to(ROOT).as_posix()
+        content = relative.encode().lower() + b"\n" + path.read_bytes().lower()
+        if relative == "foundry/distill.py":
+            assert content.count(b'"colab_metrics.json"') == 1
+            content = content.replace(b'"colab_metrics.json"', b'""')
+        for term in (*terms, b"colab"):
+            assert term not in content, f"{relative}: {term.decode()}"
 
 
 def test_appliance_image_copies_only_runtime_sources_from_checkout():

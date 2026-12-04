@@ -11,7 +11,7 @@ from typing import Any, Optional
 from .environment import ConnectorBinding
 from .copilot import ChatContext, ChatRequest, copilot_health
 from .manifest import load_package
-from .model_host import AdapterRegistration, ModelRegistration
+from .model_host import AdapterRegistration, ModelRegistration, probe_model_environment
 from .runner import RunRequest, WorkflowRunner, package_summary
 from .sandbox import SandboxConfig, SandboxMode
 
@@ -38,6 +38,9 @@ def _parser() -> argparse.ArgumentParser:
     pkg = commands.add_parser("pkg").add_subparsers(dest="operation", required=True)
     pkg.add_parser("validate").add_argument("package_dir", type=Path)
     models = commands.add_parser("model").add_subparsers(dest="operation", required=True)
+    probe = models.add_parser("probe")
+    probe.add_argument("--json", action="store_true")
+    probe.add_argument("--packages-dir", type=Path, default=os.getenv("LILIES_PACKAGES_DIR"))
     register = models.add_parser("register")
     register.add_argument("--model-id", required=True)
     register.add_argument("--provider-kind", required=True, choices=["openai_compatible", "vllm", "llama_cpp", "mock"])
@@ -86,6 +89,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _execute(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command == "model" and args.operation == "probe":
+        return probe_model_environment(args.data_dir, packages_dir=args.packages_dir)
     if args.command == "pkg":
         return package_summary(args.package_dir)
     config = SandboxConfig(mode=SandboxMode(args.sandbox_mode))

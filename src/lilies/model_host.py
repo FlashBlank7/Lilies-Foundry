@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import ntpath
+import shutil
 import ipaddress
 import math
 import re
 import json
 import os
 import sqlite3
+import struct
 import tempfile
 import unicodedata
 from collections import Counter
@@ -54,7 +57,7 @@ def evaluate_contract_health(context_policy: dict, tool_contracts: list, output_
     actual = canonical_contract_hash(context_policy, tool_contracts, output_schema)
     matched = None if expected_contract_hash is None else actual == validate_sha256(expected_contract_hash)
     if matched is None:
-        status, message = "unpinned", "No expected contract hash is bound"
+        status, message = "red" if enforce else "unpinned", "No expected contract hash is bound"
     elif matched:
         status, message = "green", "Contract hash matches"
     else:
@@ -115,6 +118,57 @@ class MockModelRegistration(ModelRegistration):
     mock_responses: dict[str, JsonValue]
 
 
+def _read_registration(row, cls):
+    fields = _decode(row)
+    fields.pop("created_at")
+    if cls is ModelRegistration:
+        if fields.get("mock_responses") is None:
+            fields.pop("mock_responses", None)
+        else:
+            cls = MockModelRegistration
+    return cls.model_validate(fields)
+
+
+PROJECTION_BASE_NAME = "lilies-hash-projection"
+
+
+def _base_model_paths(model):
+    served = model.served_model_name
+    if model.provider_kind == "local_safetensors":
+        return served, PROJECTION_BASE_NAME
+    if model.provider_kind == "vllm" and os.getenv("LILIES_VLLM_ADAPTER_DIR"):
+        return served, os.getenv("LILIES_VLLM_BASE_MODEL_PATH", served)
+    return served, served
+
+
+def _adapter_base_name(config, default):
+    if "base_model_name_or_path" not in config:
+        return default
+    name = config["base_model_name_or_path"]
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("base_model_name_or_path must be a nonblank string")
+    return name
+
+
+def _environment_base(slot):
+    endpoint = os.getenv("LILIES_MODEL_ENDPOINT")
+    if slot == "base" and endpoint:
+        return ModelRegistration(model_id=slot, provider_kind=os.getenv("LILIES_MODEL_BACKEND", "vllm"),
+                                 endpoint_url=endpoint, served_model_name=os.getenv("LILIES_SERVED_MODEL_NAME", "base"))
+
+
+def _absolute_adapter_path(path):
+    if not isinstance(path, str):
+        return None
+    windows = PureWindowsPath(path)
+    if windows.is_absolute():
+        if not windows.name or {".", ".."}.intersection(re.split(r"[\\/]", path)):
+            return None
+        return ntpath.normcase(ntpath.normpath(path))
+    if path.startswith("/"):
+        return None if {"", ".", ".."}.intersection(path[1:].split("/")) else path
+
+
 class AdapterRegistration(_Strict):
     adapter_id: Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")]
     slot_name: Name
@@ -125,9 +179,15 @@ class AdapterRegistration(_Strict):
 
     @field_validator("adapter_metadata")
     @classmethod
-    def validate_lora_id(cls, metadata):
-        value = (metadata or {}).get("lora_id", 0)
-        if type(value) is not int or value < 0:
+    def validate_adapter_metadata(cls, metadata):
+        if metadata is None:
+            return None
+        if "gguf_sha256" in metadata:
+            validate_sha256(metadata["gguf_sha256"])
+        if "server_lora_path" in metadata and not _absolute_adapter_path(metadata["server_lora_path"]):
+            raise ValueError("server_lora_path must be an absolute path")
+        value = metadata.get("lora_id")
+        if "lora_id" in metadata and (type(value) is not int or value < 0):
             raise ValueError("adapter_metadata.lora_id must be a non-negative integer")
         return metadata
 
@@ -201,14 +261,12 @@ class ModelRegistry:
             base = conn.execute("SELECT provider_kind,base_blob_sha256 FROM registered_models WHERE model_id=?",
                                 (adapter.base_model_id,)).fetchone()
         if base and base["provider_kind"] == "local_safetensors":
-            config = (adapter.adapter_metadata or {}).get("adapter_config", {})
-            if not isinstance(config, dict) or config.get("base_blob_sha256") != base["base_blob_sha256"]:
-                raise ValueError("adapter was trained against a different base")
-            weights, _ = load_projection_base(self.blob_store.resolve(base["base_blob_sha256"]))
-            load_adapter_weights(path, config, weights["head.weight"].shape[1])
+            digest = base["base_blob_sha256"]
+            _projection_weights(self.blob_store.resolve(digest), digest, adapter, path)
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self.insert_adapter(conn, adapter)
+            publish_gguf(self.blob_store, adapter, base["provider_kind"])
         return adapter
 
     @staticmethod
@@ -237,21 +295,16 @@ class ModelRegistry:
             adapter = None
             path = None
             if row:
-                fields = _decode(row)
-                fields.pop("created_at")
-                adapter = AdapterRegistration(**fields)
+                adapter = _read_registration(row, AdapterRegistration)
                 path = self.blob_store.resolve(adapter.blob_sha256, verify=True)
             row = conn.execute("SELECT * FROM registered_models WHERE model_id=?",
                                (adapter.base_model_id if adapter else slot,)).fetchone()
             if row is None:
+                default = _environment_base(slot) if adapter is None else None
+                if default:
+                    return ModelBinding(default, None, None)
                 raise ModelUnavailableError(f"unbound model_slot: {slot}")
-            fields = _decode(row)
-            fields.pop("created_at")
-            if fields["mock_responses"] is None:
-                fields.pop("mock_responses")
-                model = ModelRegistration(**fields)
-            else:
-                model = MockModelRegistration(**fields)
+            model = _read_registration(row, ModelRegistration)
         if model.base_blob_sha256:
             self.blob_store.resolve(model.base_blob_sha256, verify=True)
         return ModelBinding(model, adapter, path)
@@ -297,9 +350,8 @@ def _prepare_vllm_layout(db: Database, root: Path, binding: ModelBinding) -> Non
         raise ValueError("local vLLM adapter requires adapter_metadata.adapter_config")
     if metadata.get("peft_type") != "LORA":
         raise ValueError("local vLLM resolver requires peft_type LORA")
-    base_path = os.getenv("LILIES_VLLM_BASE_MODEL_PATH", binding.model.served_model_name)
-    served_name = binding.model.served_model_name
-    if metadata.get("base_model_name_or_path", base_path) not in (base_path, served_name):
+    served_name, base_path = _base_model_paths(binding.model)
+    if _adapter_base_name(metadata, base_path) not in (base_path, served_name):
         raise ValueError("adapter configuration names a different base model path")
     config = {**metadata, "base_model_name_or_path": base_path}
     root.mkdir(parents=True, exist_ok=True)
@@ -603,23 +655,41 @@ def load_adapter_weights(path, config, dimension=None):
     from safetensors.torch import load_file
     if not isinstance(config, dict) or config.get("peft_type") != "LORA":
         raise ValueError("expected a LoRA configuration")
+    if any(config.get(key) not in (None, {}) for key in ("rank_pattern", "alpha_pattern")):
+        raise ValueError("uniform LoRA requires empty rank_pattern and alpha_pattern")
     rank, alpha = config.get("r"), config.get("lora_alpha")
     if type(rank) is not int or rank < 1 or type(alpha) not in (int, float) or not math.isfinite(alpha) or alpha <= 0:
         raise ValueError("invalid LoRA rank or alpha")
     modules = config.get("target_modules")
-    if not isinstance(modules, list) or not modules or any(not isinstance(m, str) or not m for m in modules):
+    if not isinstance(modules, (list, str)) or not modules:
         raise ValueError("invalid LoRA target modules")
+    if isinstance(modules, list) and any(not isinstance(m, str) or not m for m in modules):
+        raise ValueError("invalid LoRA target modules")
+    try:
+        pattern = re.compile(modules) if isinstance(modules, str) and modules != "all-linear" else None
+    except re.error as exc:
+        raise ValueError("invalid LoRA target module regex") from exc
     weights = load_file(str(path), device="cpu")
     pairs = {}
+    matched_modules = set()
     for key, tensor in weights.items():
         match = re.fullmatch(r"(.+)\.lora_([AB])\.weight", key)
-        if not match or match[1].split(".")[-1] not in modules or tensor.ndim != 2:
+        if not match or tensor.ndim != 2:
+            raise ValueError("unexpected LoRA tensor")
+        parts = match[1].split(".")
+        if isinstance(modules, list):
+            targets = [t for t in modules if match[1] == t or match[1].endswith("." + t)]
+            if not targets:
+                raise ValueError("unexpected LoRA tensor")
+            matched_modules.update(targets)
+        if pattern and not any(pattern.fullmatch(".".join(parts[i:])) for i in range(len(parts))):
             raise ValueError("unexpected LoRA tensor")
         side = match[2]
         if tensor.shape[0 if side == "A" else 1] != rank or not tensor.is_floating_point() or not tensor.isfinite().all():
             raise ValueError("invalid LoRA tensor or rank")
         pairs.setdefault(match[1], set()).add(side)
-    if ({key.split(".")[-1] for key in pairs} != set(modules) or any(sides != {"A", "B"} for sides in pairs.values())):
+    if (not pairs or any(sides != {"A", "B"} for sides in pairs.values())
+            or isinstance(modules, list) and matched_modules != set(modules)):
         raise ValueError("incomplete LoRA tensor pairs")
     if dimension is not None:
         expected = {"base_model.model." + layer + ".lora_" + side + ".weight":
@@ -631,28 +701,341 @@ def load_adapter_weights(path, config, dimension=None):
     return weights
 
 
+def _projection_weights(base_path, base_digest, adapter, adapter_path):
+    base, spec = load_projection_base(base_path)
+    if not adapter:
+        return base, spec, None, 0
+    config = (adapter.adapter_metadata or {}).get("adapter_config", {})
+    if not isinstance(config, dict) or config.get("base_blob_sha256") != base_digest:
+        raise ValueError("adapter was trained against a different base")
+    weights = load_adapter_weights(adapter_path, config, base["head.weight"].shape[1])
+    return base, spec, weights, config["lora_alpha"] / config["r"]
+
+
+def verify_gguf(path: Path) -> None:
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+
+        def read(n):
+            if n > size - stream.tell():
+                raise ValueError("truncated GGUF adapter")
+            data = stream.read(n)
+            if len(data) != n:
+                raise ValueError("truncated GGUF adapter")
+            return data
+
+        def unpack(fmt):
+            return struct.unpack("<" + fmt, read(struct.calcsize("<" + fmt)))
+
+        def string():
+            return read(unpack("Q")[0]).decode("utf-8")
+
+        scalars = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f",
+                   7: "B", 10: "Q", 11: "q", 12: "d"}
+
+        def value(kind):
+            if kind == 8:
+                return string()
+            if kind in scalars:
+                scalar, = unpack(scalars[kind])
+                if kind == 7 and scalar > 1:
+                    raise ValueError("invalid GGUF boolean")
+                return scalar
+            if kind == 9:
+                element, count = unpack("IQ")
+                if element in (7, 8):
+                    for _ in range(count):
+                        value(element)
+                    return
+                if element in scalars:
+                    length = count * struct.calcsize("<" + scalars[element])
+                    if length > size - stream.tell():
+                        raise ValueError("truncated GGUF array")
+                    stream.seek(length, os.SEEK_CUR)
+                    return
+            raise ValueError("invalid GGUF metadata type")
+
+        magic, version, tensors, fields = unpack("4sIQQ")
+        if magic != b"GGUF" or version != 3 or not tensors or not fields:
+            raise ValueError("expected a GGUF v3 adapter")
+        metadata = {}
+        for _ in range(fields):
+            key, kind = string(), unpack("I")[0]
+            if len(key) > 65535 or not re.fullmatch(r"[a-z0-9_]+(?:\.[a-z0-9_]+)*", key) or key in metadata:
+                raise ValueError("invalid GGUF metadata key")
+            metadata[key] = kind, value(kind)
+        arch_type, arch = metadata.get("general.architecture", (None, None))
+        alpha_type, alpha = metadata.get("adapter.lora.alpha", (None, None))
+        align_type, alignment = metadata.get("general.alignment", (4, 32))
+        if (metadata.get("general.type") != (8, "adapter") or metadata.get("adapter.type") != (8, "lora")
+                or arch_type != 8 or not arch.strip() or alpha_type != 6 or not math.isfinite(alpha) or alpha <= 0
+                or align_type != 4 or not alignment or alignment & (alignment - 1)):
+            raise ValueError("invalid GGUF LoRA metadata")
+        pairs = {}
+        expected_offset = 0
+        for _ in range(tensors):
+            name = string()
+            prefix, _, side = name.rpartition(".lora_")
+            if not re.fullmatch(r"[!-~]{1,63}", name) or not prefix or side not in ("a", "b") or unpack("I") != (2,):
+                raise ValueError("invalid GGUF LoRA tensor")
+            width, height, dtype, offset = unpack("QQIQ")
+            pair = pairs.setdefault(prefix, {})
+            if not width or not height or dtype not in (0, 1, 30) or offset != expected_offset or side in pair:
+                raise ValueError("invalid GGUF tensor layout")
+            pair[side] = height if side == "a" else width
+            raw_end = offset + width * height * (4 if dtype == 0 else 2)
+            expected_offset = (raw_end + alignment - 1) & -alignment
+        data_start = (stream.tell() + alignment - 1) & -alignment
+        if data_start + raw_end > size:
+            raise ValueError("truncated GGUF tensors")
+        if any(pair.keys() != {"a", "b"} for pair in pairs.values()):
+            raise ValueError("incomplete GGUF LoRA pair")
+        if any(pair["a"] != pair["b"] for pair in pairs.values()):
+            raise ValueError("GGUF LoRA pair ranks differ")
+
+
+def publish_gguf(store, adapter, backend):
+    digest = (adapter.adapter_metadata or {}).get("gguf_sha256")
+    if digest is None and backend != "llama_cpp":
+        return
+    if not digest:
+        raise ValueError("llama_cpp requires gguf_sha256")
+    target = store.directory.parent / "llamacpp" / (digest + ".gguf")
+    def check_layout():
+        for path in (store.directory.parent.parent, store.directory.parent, store.directory, target.parent, target):
+            if path.is_symlink() or path.resolve() != path.parent.resolve() / path.name:
+                raise ValueError("linked adapter layout")
+
+    check_layout()
+    source = store.resolve(digest)
+    verify_gguf(source)
+    target.parent.mkdir(exist_ok=True)
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        pass
+    if target.is_symlink() or target.stat().st_mode & 0o222 or not target.samefile(source):
+        raise ValueError("published GGUF must be a read-only hard link to its CAS blob")
+    check_layout()
+
+
+def _model_headers(model):
+    headers = {"Content-Type": "application/json"}
+    if model.auth_secret_ref:
+        secret = os.environ.get(model.auth_secret_ref[4:])
+        if not secret or not secret.isascii() or not secret.isprintable():
+            raise ModelUnavailableError("model credential is unavailable or invalid")
+        headers["Authorization"] = "Bearer " + secret
+    return headers
+
+
+def _model_get(opener, model, route, timeout):
+    request = Request(_endpoint(model.endpoint_url) + route, headers=_model_headers(model))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read((1 << 20) + 1)
+        if len(raw) <= 1 << 20:
+            return _json_value(raw)
+    except (OSError, ValueError, HTTPException):
+        pass
+    raise ModelUnavailableError("model endpoint failed at " + route)
+
+
+def _llama_adapter_id(opener, binding, timeout):
+    metadata = binding.adapter.adapter_metadata or {}
+    filename = validate_sha256(metadata.get("gguf_sha256")) + ".gguf"
+    published = binding.blob_path.parents[1] / "llamacpp" / filename
+    paths = [metadata["server_lora_path"]] if "server_lora_path" in metadata else ["/models/loras/" + filename, str(published.resolve())]
+    paths = {_absolute_adapter_path(path) for path in paths}
+    entries = _model_get(opener, binding.model, "/lora-adapters", timeout)
+    matches = [item.get("id") for item in entries if isinstance(item, dict)
+               and _absolute_adapter_path(item.get("path")) in paths] if isinstance(entries, list) else []
+    if len(matches) != 1 or type(matches[0]) is not int or matches[0] < 0:
+        raise ModelUnavailableError("expected one matching adapter with a valid id at /lora-adapters")
+    if sum(isinstance(item, dict) and item.get("id") == matches[0] for item in entries) != 1:
+        raise ModelUnavailableError("ambiguous adapter id at /lora-adapters")
+    return matches[0]
+
+
+def probe_model_environment(home_dir, timeout_s=2.0, *, packages_dir=None):
+    """Inspect deployed slots using read-only storage and small HTTP inventories."""
+    from contextlib import closing
+    from .manifest import NodeType, load_package
+
+    home = Path(home_dir)
+    store = BlobStore(home, create=False)
+    db = home / "lilies.db"
+    models, adapters, registered_paths, slots = {}, {}, set(), {}
+    packages = {}
+    if db.is_file():
+        # An immutable snapshot avoids creating WAL sidecars on an idle database.
+        wal = Path(str(db) + "-wal")
+        if wal.exists() and not Path(str(db) + "-shm").exists():
+            raise ModelUnavailableError("live registry has no readable WAL index")
+        uri = db.resolve().as_uri() + ("?mode=ro" if wal.exists() else "?mode=ro&immutable=1")
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "registered_packages" in tables:
+                for (rowid,) in conn.execute("SELECT rowid FROM registered_packages"):
+                    try:
+                        path, = conn.execute("SELECT package_dir FROM registered_packages WHERE rowid=?", (rowid,)).fetchone()
+                        registered_paths.add(Path(path).resolve())
+                    except Exception as exc:
+                        packages[f"<corrupt_package_row:{rowid}>"] = dict(error=str(exc), runnable=False, runnable_in_lite=False)
+            for table, key, cls, registrations in (
+                    ("registered_models", "model_id", ModelRegistration, models),
+                    ("registered_adapters", "slot_name", AdapterRegistration, adapters)):
+                if table not in tables:
+                    continue
+                base_id = f"CASE WHEN typeof({key})='text' AND {key}='base' THEN {key} END"
+                for rowid, base_name in conn.execute(f"SELECT rowid, {base_id} FROM {table}"):
+                    name = base_name or f"{table}[{rowid}]"
+                    try:
+                        row = conn.execute(f"SELECT * FROM {table} WHERE rowid=?", (rowid,)).fetchone()
+                        raw_id = row[key]
+                        if isinstance(raw_id, str) and raw_id:
+                            name = raw_id
+                        registrations[name] = _read_registration(row, cls)
+                    except Exception as exc:
+                        slots[name] = dict(ready=False, error=str(exc))
+
+    opener = build_opener(ProxyHandler({}), NoRedirectHandler())
+
+    def probe(model, adapter=None):
+        metadata = (adapter.adapter_metadata or {}) if adapter else {}
+        digest = adapter.blob_sha256 if adapter else model.base_blob_sha256
+        slot = dict(backend=model.provider_kind, ready=False, expected_contract_hash=adapter.expected_contract_hash
+                    if adapter else None, blob_sha256=digest, gguf_sha256=metadata.get("gguf_sha256"),
+                    primary_valid=False, gguf_valid=False)
+        try:
+            base = store.resolve(model.base_blob_sha256) if model.base_blob_sha256 else None
+            primary = store.resolve(adapter.blob_sha256) if adapter else base
+            slot["primary_valid"] = primary is not None
+            if "gguf_sha256" in metadata:
+                verify_gguf(store.resolve(metadata["gguf_sha256"]))
+                slot["gguf_valid"] = True
+            if model.provider_kind in ("vllm", "openai_compatible"):
+                inventory = _model_get(opener, model, "/v1/models", timeout_s)
+                name = adapter.adapter_id if adapter else model.served_model_name
+                slot["ready"] = any(isinstance(item, dict) and item.get("id") == name for item in inventory["data"])
+            elif model.provider_kind == "llama_cpp" and (not adapter or slot["gguf_valid"]):
+                health = _model_get(opener, model, "/health", timeout_s)
+                if adapter:
+                    slot["server_id"] = _llama_adapter_id(opener, ModelBinding(model, adapter, primary), timeout_s)
+                slot["ready"] = health.get("status") == "ok"
+            elif model.provider_kind == "local_safetensors":
+                _projection_weights(base, model.base_blob_sha256, adapter, primary)
+                slot["ready"] = True
+            elif model.provider_kind == "mock":
+                slot["ready"] = isinstance(model, MockModelRegistration) and bool(model.mock_responses)
+        except Exception as exc:
+            slot["error"] = str(exc)
+        return slot
+
+    slots.update((model_id, probe(model)) for model_id, model in models.items())
+    for name, adapter in adapters.items():
+        try:
+            slots[name] = probe(models[adapter.base_model_id], adapter)
+        except Exception as exc:
+            slots[name] = dict(ready=False, error=str(exc))
+    if "base" not in slots:
+        try:
+            model = _environment_base("base")
+            if model:
+                slots["base"] = probe(model)
+        except ValueError as exc:
+            slots["base"] = dict(ready=False, error=str(exc))
+    if packages_dir is None:
+        packages_dir = os.getenv("LILIES_PACKAGES_DIR")
+    catalog = Path(packages_dir) if packages_dir is not None else home / "packages"
+    deployed = set()
+    try:
+        catalog = catalog.resolve()
+        entries = registered_paths.union(catalog.glob("*.lilies"))
+    except Exception as exc:
+        packages[str(catalog)] = dict(error=str(exc), runnable=False, runnable_in_lite=False)
+        entries = set()
+    for entry in entries:
+        try:
+            path = entry.resolve(strict=True)
+            if (path != catalog and path.is_relative_to(catalog) and path.is_dir()
+                    and (path / "manifest.json").resolve().is_relative_to(catalog)):
+                deployed.add(path)
+        except Exception as exc:
+            packages[str(entry)] = dict(error=str(exc), runnable=False, runnable_in_lite=False)
+    seen_valid_package_ids = set()
+    for path in sorted(deployed):
+        try:
+            manifest = load_package(path).manifest
+            if manifest.package_id in seen_valid_package_ids:
+                packages[manifest.package_id] = dict(error="ambiguous deployed package id", runnable=False, runnable_in_lite=False)
+                continue
+            seen_valid_package_ids.add(manifest.package_id)
+            for node in manifest.nodes:
+                reference = node.config.get("prompt_template") or node.config.get("script")
+                if reference:
+                    asset = path / reference
+                    if asset.is_symlink() or not asset.is_file() or not asset.resolve(strict=True).is_relative_to(path):
+                        raise ValueError(f"expected a regular package file for node {node.id!r} at {asset}")
+        except Exception as exc:
+            packages[str(path)] = dict(error=str(exc), runnable=False, runnable_in_lite=False)
+            continue
+        pins = {entry.slot: entry.sha256 for entry in manifest.model_slots}
+        needed = set()
+        blocked = set()
+        for name, digest in pins.items():
+            try:
+                store.resolve(digest)
+            except Exception:
+                blocked.add(name)
+        for node in manifest.nodes:
+            if node.type != NodeType.llm_step:
+                continue
+            cfg = node.typed_config()
+            name = cfg.model_slot
+            needed.add(name)
+            slot = slots.get(name, {})
+            if (not slot.get("ready") or name in pins and pins[name] != slot["blob_sha256"]
+                    or cfg.enforce_contract_hash and canonical_contract_hash(cfg.context_policy, [], cfg.output_schema)
+                    != slot.get("expected_contract_hash")):
+                blocked.add(name)
+        packages[manifest.package_id] = dict(runnable=not blocked, runnable_in_lite=not (needed or blocked),
+                                             required_slots=sorted(needed | pins.keys()), blocked_slots=sorted(blocked))
+    tiers = {slot["backend"] for slot in slots.values() if slot["ready"]}
+    if "openai_compatible" in tiers:
+        tiers.add("vllm")
+    gpu = os.getenv("CUDA_VISIBLE_DEVICES")
+    return dict(cpu_logical_cores=os.cpu_count(), gpu_hint=(gpu not in ("", "-1") if gpu is not None
+                else shutil.which("nvidia-smi") is not None), slots=slots, packages=packages,
+                recommended_tier=next((tier for tier in ("vllm", "llama_cpp") if tier in tiers), "lite_only"))
+
+
 class LiliesModelHost:
     def __init__(self, registry: ModelRegistry, mock_responses: Optional[Union[dict, Callable]] = None):
         self.registry = registry
         self.mock_responses = mock_responses
         self.opener = build_opener(ProxyHandler({}), NoRedirectHandler())
 
-    def complete_json(self, binding: Union[str, ModelBinding], system: str, user: str, output_schema: dict) -> dict:
+    def complete_json(self, binding: Union[str, ModelBinding], system: str, user: str, output_schema: dict, *,
+                      context_policy: Optional[dict] = None, tool_contracts: Optional[list[dict]] = None,
+                      enforce_contract_hash: bool = False) -> dict:
         if isinstance(binding, str):
             binding = self.registry.resolve(binding)
+        if context_policy is not None:
+            health = evaluate_contract_health(context_policy, tool_contracts or [], output_schema,
+                                              binding.expected_hash, enforce=enforce_contract_hash)
+            if enforce_contract_hash and health.matched is not True:
+                raise ContractHashMismatchError(health.message)
+        elif enforce_contract_hash:
+            raise ContractHashMismatchError("explicit context_policy required")
         model = binding.model
         secret = None
         if model.provider_kind == "local_safetensors":
             import torch
-            base, spec = load_projection_base(self.registry.blob_store.resolve(model.base_blob_sha256))
+            base_path = self.registry.blob_store.resolve(model.base_blob_sha256)
+            base, spec, weights, scale = _projection_weights(base_path, model.base_blob_sha256, binding.adapter, binding.blob_path)
             dimension = base["head.weight"].shape[1]
-            weights, scale = None, 0
-            if binding.adapter:
-                config = (binding.adapter.adapter_metadata or {}).get("adapter_config", {})
-                if config.get("base_blob_sha256") != model.base_blob_sha256:
-                    raise ValueError("adapter was trained against a different base")
-                weights = load_adapter_weights(binding.blob_path, config, dimension)
-                scale = config["lora_alpha"] / config["r"]
             payload = _json_value(user)
             row = payload["row"] if "row" in payload else payload["inputs"]
             with torch.inference_mode():
@@ -675,9 +1058,9 @@ class LiliesModelHost:
                 name = binding.adapter.adapter_id
             payload = dict(model=name, temperature=0, messages=[dict(role="system", content=system),
                            dict(role="user", content=user)], response_format={"type": "json_object"})
-            if binding.adapter and model.provider_kind == "llama_cpp":
-                lora_id = (binding.adapter.adapter_metadata or {}).get("lora_id", 0)
-                payload["lora"] = [{"id": lora_id, "scale": 1.0}]
+            if model.provider_kind == "llama_cpp":
+                payload["lora"] = ([{"id": _llama_adapter_id(self.opener, binding, 2), "scale": 1.0}]
+                                   if binding.adapter else [])
             elif binding.adapter and model.provider_kind == "vllm":
                 layout = os.getenv("LILIES_VLLM_ADAPTER_DIR")
                 if layout:
@@ -686,12 +1069,8 @@ class LiliesModelHost:
                 root = os.getenv("LILIES_MODEL_BLOB_DIR")
                 path = Path(root) / binding.blob_path.name if root else binding.blob_path
                 payload["extra_body"] = {"lora_adapter_path": str(path)}
-            headers = {"Content-Type": "application/json"}
-            if model.auth_secret_ref:
-                secret = os.environ.get(model.auth_secret_ref[4:])
-                if not secret or not secret.isascii() or not secret.isprintable():
-                    raise ModelUnavailableError("model credential is unavailable or invalid")
-                headers["Authorization"] = "Bearer " + secret
+            headers = _model_headers(model)
+            secret = headers.get("Authorization", "")[7:] or None
             url = _endpoint(model.endpoint_url) + "/v1/chat/completions"
             req = Request(url, data=canonical(payload).encode("utf-8"), headers=headers, method="POST")
             try:
