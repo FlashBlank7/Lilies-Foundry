@@ -15,6 +15,7 @@ if __name__ == "__main__":
 from lilies.model_host import _json_value
 
 from .compiler import compile_or_validate_package, export_offline_bundle, import_offline_bundle
+from .templates import TEMPLATES, scaffold_package
 from .distill import (export_hf_distill_bundle, ingest_hf_distill_result, load_training_jsonl,
                       distill_package, synthesize_candidates,
                       validate_teacher_provenance)
@@ -28,6 +29,19 @@ class _Parser(argparse.ArgumentParser):
 def _parser():
     parser = _Parser(prog="python -m foundry.cli")
     sub = parser.add_subparsers(dest="command", required=True)
+    init = sub.add_parser("init", help="从模板创建工作流项目")
+    init.add_argument("target_dir", type=Path)
+    init.add_argument("--template", required=True, choices=TEMPLATES)
+    init.add_argument("--package-id")
+    init.add_argument("--name")
+    studio = sub.add_parser("studio", help="启动工厂开发控制台")
+    studio.add_argument("--workspace", type=Path, default=Path.cwd())
+    studio.add_argument("--lock-workspace", action="store_true")
+    studio.add_argument("--host", default="127.0.0.1")
+    studio.add_argument("--port", type=int, default=8765)
+    studio.add_argument("--access-token")
+    studio.add_argument("--source-data-dir", type=Path)
+    studio.add_argument("--no-browser", action="store_true")
     build = sub.add_parser("build", help="validate a package and optionally pin a declared model slot")
     build.add_argument("package", type=Path)
     build.add_argument("--sample", type=Path)
@@ -111,7 +125,25 @@ def _distill(args):
 def main(argv=None):
     try:
         args = _parser().parse_args(argv)
-        if args.command == "build":
+        if args.command == "init":
+            result = scaffold_package(args.target_dir, args.template, args.package_id, args.name)
+        elif args.command == "studio":
+            import uvicorn
+            from .studio import create_studio_app
+
+            app = create_studio_app(args.workspace, host=args.host, lock_workspace=args.lock_workspace,
+                                    access_token=args.access_token, source_data_dir=args.source_data_dir)
+            if not args.no_browser:
+                import webbrowser
+                from threading import Timer
+
+                host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+                if ":" in host:
+                    host = f"[{host}]"
+                Timer(1, webbrowser.open, args=[f"http://{host}:{args.port}/studio/"]).start()
+            uvicorn.run(app, host=args.host, port=args.port, workers=1, proxy_headers=False)
+            return 0
+        elif args.command == "build":
             result = compile_or_validate_package(args.package, args.sample, args.update_model_slot)
         elif args.command == "distill":
             with redirect_stdout(sys.stderr):
