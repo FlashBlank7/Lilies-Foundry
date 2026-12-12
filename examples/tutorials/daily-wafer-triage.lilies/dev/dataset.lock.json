@@ -1,0 +1,60 @@
+{
+  "archive_sha256": "eea568baf3c2229096d7d294cf0b096b5502bd96d92c0b80a65b84714059be8e",
+  "artifact_sha256": {
+    "dev/wafer_logreg_v1.model.json": "3f7a00c3f75c09fce1a48d6f53abbc0bb1108361547ebbe6bd8311a6c4a579a0",
+    "mocks/seed_batches.json": "bab3d8b9521e62cb326fdf105c9cd436de95b4c98775e85a9394ea9535a0e1b1",
+    "tests/ground_truth_blind.json": "dfbe31887dcdf0806ebceac86ce0524544367289b6e160099d58d0c2768582b1"
+  },
+  "classes": {
+    "fail": 104,
+    "pass": 1463
+  },
+  "dataset": {
+    "authors": [
+      "Michael McCann",
+      "Adrian Johnston"
+    ],
+    "changes": "Chronological subsets, selected sensor columns, NaN encoded as null, source-row IDs and ISO timestamps",
+    "doi": "10.24432/C54305",
+    "license": "CC BY 4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "publisher": "UCI Machine Learning Repository",
+    "title": "SECOM",
+    "url": "https://archive.ics.uci.edu/dataset/179/secom",
+    "year": 2008
+  },
+  "member_sha256": {
+    "secom.data": "20f0e7ee434f7dcbae0eea9ffff009a2b57f42d6b0dc9a5bd4f00782c0a3374c",
+    "secom.names": "6d91b0b46cdee03064ee3e3112f937c1b3f7fcd9933575794ec07974e6f1ea59",
+    "secom_labels.data": "126884cf453705c9e61a903fe906f0665a3b45ce3639e621edc5c93c89627e03"
+  },
+  "rows": 1567,
+  "sensor_columns": 590,
+  "split": {
+    "demo_batches": {
+      "2008-10-02": 25,
+      "2008-10-03": 25,
+      "2008-10-04": 18
+    },
+    "held_out_classes": {
+      "fail": 21,
+      "pass": 321
+    },
+    "held_out_rows": 342,
+    "rule": "Stable sort by timestamp then original row; hold out entire dates at or after the date of zero-based row floor(0.8*N). Export up to the first 25 chronological rows of each of the earliest three held-out days having at least 15 rows, using timestamps and counts only.",
+    "train_before": "2008-10-02",
+    "train_classes": {
+      "fail": 83,
+      "pass": 1142
+    },
+    "train_rows": 1225,
+    "unused_held_out_rows": 274
+  },
+  "training": {
+    "feature_selection": "Drop >20% train missingness and constants; top 14 absolute Pearson scores after train-median imputation and scaling. First ranked sensor with 0–8% (exclusive of zero) train missingness is critical.",
+    "model": "LogisticRegression(C=0.25, solver=lbfgs, class_weight=balanced, max_iter=1000)",
+    "numpy": "1.26.4",
+    "scikit_learn": "1.0.2",
+    "scipy": "1.13.1"
+  }
+}

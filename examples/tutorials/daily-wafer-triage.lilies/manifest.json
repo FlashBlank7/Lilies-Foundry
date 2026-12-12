@@ -1,0 +1,161 @@
+{
+  "schema_version": "1.0",
+  "package_id": "daily-wafer-triage",
+  "version": "1.0.0",
+  "name": "晶圆日检风险分流",
+  "description": "用真实 UCI SECOM 传感器记录演示读取、风险评分、复核和回写。",
+  "model_slots": [
+    {
+      "slot": "wafer_risk_logreg",
+      "sha256": "3f7a00c3f75c09fce1a48d6f53abbc0bb1108361547ebbe6bd8311a6c4a579a0",
+      "filename": "wafer_logreg_v1.model.json",
+      "description": "14 个 SECOM 传感器的逻辑回归权重与预处理参数"
+    }
+  ],
+  "connector_slots": [
+    {
+      "slot": "daily_form_api",
+      "required_methods": [
+        "GET",
+        "POST"
+      ],
+      "required_paths": [
+        "/api/v1/daily-forms",
+        "/api/v1/predictions",
+        "/api/v1/predictions/outcome"
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "id": "intake",
+      "type": "input_form",
+      "title": "选择日检批次",
+      "config": {
+        "inputs": [],
+        "parameters": [
+          {
+            "name": "batch_date",
+            "label": "检测日期（YYYY-MM-DD）",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "name": "review_margin",
+            "label": "人工复核半宽",
+            "param_type": "float",
+            "default": 0.08,
+            "min_value": 0,
+            "max_value": 0.49
+          }
+        ]
+      }
+    },
+    {
+      "id": "fetch_daily_forms",
+      "type": "http_step",
+      "title": "读取日检表",
+      "depends_on": [
+        "intake"
+      ],
+      "config": {
+        "connector_slot": "daily_form_api",
+        "method": "GET",
+        "path": "/api/v1/daily-forms",
+        "query_params": {
+          "batch_date": "{param.batch_date}"
+        }
+      }
+    },
+    {
+      "id": "score_wafer_forms",
+      "type": "python_step",
+      "title": "运行风险模型",
+      "depends_on": [
+        "fetch_daily_forms"
+      ],
+      "config": {
+        "script": "steps/predict.py",
+        "required_blobs": {
+          "risk_model": "wafer_risk_logreg"
+        },
+        "output_keys": [
+          "records",
+          "expected_total_rows",
+          "daily_triage_summary"
+        ]
+      }
+    },
+    {
+      "id": "review_gate",
+      "type": "gate_step",
+      "title": "行数守恒与异常隔离",
+      "depends_on": [
+        "score_wafer_forms"
+      ],
+      "config": {
+        "source_step": "score_wafer_forms",
+        "records_key": "records",
+        "quarantine_flag_field": "quarantine",
+        "editable_columns": [
+          "sensor_059",
+          "sensor_431",
+          "sensor_103",
+          "sensor_430",
+          "sensor_434",
+          "sensor_435",
+          "sensor_436",
+          "sensor_021",
+          "sensor_510",
+          "sensor_028",
+          "sensor_298",
+          "sensor_079",
+          "sensor_163",
+          "sensor_129"
+        ],
+        "conservation_rules": [
+          {
+            "kind": "row_count"
+          }
+        ]
+      }
+    },
+    {
+      "id": "writeback_predictions",
+      "type": "http_step",
+      "title": "回写已过门禁的预测",
+      "depends_on": [
+        "review_gate"
+      ],
+      "config": {
+        "connector_slot": "daily_form_api",
+        "method": "POST",
+        "path": "/api/v1/predictions",
+        "source_step": "review_gate",
+        "records_key": "passed_rows",
+        "body_template": {
+          "form_id": "{form_id}",
+          "batch_date": "{batch_date}",
+          "failure_probability": "{failure_probability}",
+          "prediction_badge": "{prediction_badge}",
+          "model_version": "{model_version}"
+        },
+        "operation_key_fields": [
+          "form_id"
+        ],
+        "idempotency_key_template": "triage:{form_id}:{model_version}",
+        "outcome_query": {
+          "path": "/api/v1/predictions/outcome"
+        }
+      }
+    }
+  ],
+  "output_artifacts": [
+    {
+      "name": "daily_triage_summary.json",
+      "kind": "json",
+      "path_key": "daily_triage_summary",
+      "description": "本批风险分数、标记、复核原因与包版本"
+    }
+  ]
+}

@@ -26,7 +26,7 @@ from . import __version__
 from .cas import BlobIntegrityError, BlobRecord
 from .copilot import ChatRequest, OperatorCopilot
 from .environment import ConnectorBinding, CopilotPolicy
-from .manifest import ResumeIntegrityError, load_package
+from .manifest import ResumeIntegrityError, installed_packages, load_package, package_is_active
 from .model_host import AdapterRegistration, MockModelRegistration, ModelRegistration, ModelUnavailableError, probe_model_environment
 from .runner import (ResumeConflictError, RunPayload, RunRequest, RunResult, WorkflowRunner,
                      _STORED_UNMAPPED_SOURCE_INDEX, _output_directory, inspect_input, package_summary)
@@ -42,6 +42,15 @@ class _Ingest(BaseModel):
 class _Package(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     package_dir: Path = Field(strict=False)
+
+
+class PackageRegistrationPayload(_Package):
+    activate: bool = True
+
+
+class _Activation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    version: str = Field(min_length=1)
 
 
 class _Upload(BaseModel):
@@ -75,8 +84,7 @@ _MAX_UPLOAD = 32 * 1024 * 1024
 _STATIC = Path(__file__).with_name("static")
 
 
-def _package_info(path: Path) -> dict:
-    package = load_package(path)
+def _package_info(package) -> dict:
     doc = package.manifest.model_dump(mode="json")
     doc["nodes"] = [node.model_dump(mode="json") for node in package.manifest.topological_order()]
     return dict(doc, package_dir=str(package.package_dir))
@@ -112,9 +120,9 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
     def inside_catalog(path: Path) -> bool:
         return path != packages_dir and path.is_relative_to(packages_dir)
 
-    def checked_package(path: Path) -> Path:
+    def checked_package(path: Path, *, include_root: bool = False) -> Path:
         path = path.resolve()
-        if enforce_catalog and not inside_catalog(path):
+        if enforce_catalog and not (inside_catalog(path) or include_root and path == packages_dir):
             raise HTTPException(403, "package is outside the deployed catalog")
         return path
 
@@ -129,37 +137,82 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
         return FileResponse(_STATIC / asset)
 
     @app.post("/api/v1/packages")
-    def register_package(body: _Package):
+    def register_package(body: PackageRegistrationPayload):
         try:
-            info = _package_info(checked_package(body.package_dir))
+            package = load_package(checked_package(body.package_dir))
+            with db.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                execute(db.register_package, conn, package, activate=body.activate)
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc)) from exc
-        with db.connect() as conn:
-            conn.execute("INSERT OR IGNORE INTO registered_packages VALUES (?)", (info["package_dir"],))
-        return info
+        return _package_info(package)
+
+    def installed_at(conn, *, confined):
+        paths = [Path(row[0]) for row in conn.execute("SELECT package_dir FROM registered_packages")]
+        return installed_packages(packages_dir, paths, confined=confined,
+                                  loader=lambda path: db.load_installation(conn, path)[0])
+
+    def version_info(package, pointers):
+        return dict(package_id=package.manifest.package_id, version=package.manifest.version,
+                    package_dir=str(package.package_dir), active=package_is_active(package, packages_dir, pointers))
 
     def catalog(*, deployed_only=False):
         with db.connect(read_only=True) as conn:
-            paths = {Path(row[0]) for row in conn.execute("SELECT package_dir FROM registered_packages")}
-        paths.update(path.resolve() for path in packages_dir.glob("*.lilies") if path.is_dir())
-        catalog, errors = [], []
-        for path in sorted(paths):
-            if (enforce_catalog or deployed_only) and not inside_catalog(path.resolve()):
-                continue
-            try:
-                catalog.append(_package_info(path))
-            except (ValueError, OSError) as exc:
-                errors.append(dict(package_dir=str(path), error=str(exc)))
-        return dict(packages=catalog, errors=errors)
+            conn.execute("BEGIN")
+            installed, errors = installed_at(conn, confined=enforce_catalog or deployed_only)
+            pointers = db.active_packages(conn)
+        active, versions = [], []
+        for package in installed:
+            info = version_info(package, pointers)
+            versions.append(info)
+            if info["active"]:
+                active.append(_package_info(package))
+        return dict(packages=active, installed_versions=versions,
+                    errors=[dict(package_dir=p, error=e) for p, e in errors.items()])
 
     @app.get("/api/v1/packages")
     def packages():
         return catalog()
 
+    def package_versions(package_id: str, version: Optional[str] = None):
+        with db.connect(read_only=version is None) as conn:
+            conn.execute("BEGIN" if version is None else "BEGIN IMMEDIATE")
+            installed, _ = installed_at(conn, confined=True)
+            copies = [p for p in installed if p.manifest.package_id == package_id]
+            if not copies:
+                raise HTTPException(404, "unknown deployed package id")
+            if version is not None:
+                matches = [p for p in copies if p.manifest.version == version]
+                if not matches:
+                    raise HTTPException(404, "package version is not installed")
+                if len(matches) != 1:
+                    raise HTTPException(409, "ambiguous installed package version")
+                execute(db.activate_package, conn, matches[0])
+            pointers = db.active_packages(conn)
+            versions = [version_info(p, pointers) for p in copies]
+            active = [p for p in versions if p["active"]]
+            if len(active) > 1:
+                raise HTTPException(409, "ambiguous deployed package id")
+            return dict(installed_versions=versions, active_version=active[0]["version"] if active else None,
+                        active_package_dir=active[0]["package_dir"] if active else None)
+
+    @app.get("/api/v1/packages/{package_id}/versions")
+    def list_versions(package_id: str):
+        return package_versions(package_id)
+
+    @app.post("/api/v1/packages/{package_id}/activate")
+    def activate_version(package_id: str, body: _Activation):
+        return package_versions(package_id, body.version)
+
     def deployed_path(package_id: str) -> Path:
         matches = [Path(p["package_dir"]) for p in catalog(deployed_only=True)["packages"]
                    if p["package_id"] == package_id]
         if not matches:
+            with db.connect(read_only=True) as conn:
+                selected = db.active_packages(conn).get(package_id)
+            if selected and inside_catalog(Path(selected[1]).resolve()):
+                # A damaged active installation disappears from filesystem discovery.
+                execute(runner.load_run_package, Path(selected[1]))
             raise HTTPException(404, "unknown deployed package id")
         if len(matches) != 1:
             raise HTTPException(409, "ambiguous deployed package id")
@@ -266,7 +319,13 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
             if any(isinstance(value, str) for value in body.inputs.values()):
                 raise HTTPException(403, "use an upload_id for file inputs")
         if body.package_dir is not None:
-            path_to_package = checked_package(body.package_dir)
+            path_to_package = checked_package(body.package_dir, include_root=True)
+            listing = catalog(deployed_only=deployed_only)
+            entry = next((p for p in listing["installed_versions"] if Path(p["package_dir"]) == path_to_package), None)
+            if entry is None and any(Path(e["package_dir"]) == path_to_package for e in listing["errors"]):
+                raise HTTPException(409, "installed version content changed")
+            if (entry is None and path_to_package.is_relative_to(packages_dir)) or (entry and not entry["active"]):
+                raise HTTPException(409, "package active version has changed; refresh catalog")
         else:
             path_to_package = deployed_path(body.package_id)
         inputs = dict(body.inputs)
@@ -275,7 +334,7 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
             if isinstance(value, dict) and set(value) == {"upload_id"}:
                 path = upload_path(value["upload_id"])
                 if slots is None:
-                    package = execute(load_package, path_to_package)
+                    package, _ = execute(runner.load_run_package, path_to_package)
                     slots = [s for n in package.manifest.nodes if n.type.value == "input_form"
                              for s in n.typed_config().inputs]
                 kind = path.suffix[1:].lower()
@@ -398,7 +457,15 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
 
     @app.get("/api/v1/contracts/health")
     def contract_health(package_id: str):
-        package = execute(load_package, deployed_path(package_id))
+        # Inspect contract drift at the selected installation even when its digest blocks admission.
+        with db.connect(read_only=True) as conn:
+            selected = db.active_packages(conn).get(package_id)
+        if selected and inside_catalog(Path(selected[1]).resolve()):
+            package = execute(load_package, Path(selected[1]))
+            if (package.manifest.package_id, package.manifest.version) != (package_id, selected[0]):
+                raise HTTPException(409, "installed version content changed")
+        else:
+            package = execute(load_package, deployed_path(package_id))
         return dict(package_id=package_id, nodes=execute(runner.contract_health, package), copilot=execute(copilot.health))
 
     @app.post("/api/v1/copilot/chat")
@@ -447,8 +514,19 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
         return record
 
     @app.get("/api/v1/runs/{run_id}")
-    def get_run(run_id: str, compact: bool = False):
-        return {**require_run(run_id, compact=compact), "artifacts": db.get_artifacts(run_id)}
+    def get_run(run_id: str, compact: bool = False, include_package: bool = True):
+        run = require_run(run_id, compact=compact)
+        package = None
+        if include_package and run["package_dir"]:
+            path = Path(run["package_dir"]).resolve()
+            if not enforce_catalog or inside_catalog(path):
+                try:
+                    saved = runner._saved_package(run) if run["manifest_sha256"] else load_package(path)
+                    if (saved.manifest.package_id, saved.manifest.version) == (run["package_id"], run["package_version"]):
+                        package = _package_info(saved)
+                except (ValueError, OSError):
+                    pass
+        return {**run, "package": package, "artifacts": db.get_artifacts(run_id)}
 
     @app.get("/api/v1/runs/{run_id}/events")
     def events(run_id: str):
@@ -480,6 +558,8 @@ def create_app(data_dir: Path, sandbox_config: Optional[SandboxConfig] = None,
             item = next((a for a in artifacts if a["name"] == artifact_id), None)
         if item is None:
             raise HTTPException(404, "unknown artifact")
+        if run["status"] != "completed":
+            raise HTTPException(409, "artifacts are available after the run completes")
         root = Path((run["request_snapshot"] or {}).get("output_dir", runner.runs_root)) / run_id
         stream = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
         try:

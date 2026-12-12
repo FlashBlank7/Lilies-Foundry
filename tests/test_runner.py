@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from lilies.environment import ConnectorBinding
 from lilies.model_host import ModelUnavailableError
-from lilies.runner import ConservationAssertionError, RunRequest, WorkflowInputError, WorkflowRunner
+from lilies.runner import ConservationAssertionError, ConservationFailureError, RunRequest, WorkflowInputError, WorkflowRunner
 from lilies.sandbox import SandboxConfig, SandboxMode
 
 
@@ -319,6 +320,153 @@ def test_self_reported_row_count_cannot_hide_dropped_row(setup_run):
     (package / "steps/compute.py").write_text(script, encoding="utf-8")
     with pytest.raises(ConservationAssertionError, match="row_count expected 2, received 1"):
         runner.run(RunRequest(package_dir=package, inputs={"table": [{"v": 2, "n": "a"}, {"v": 3, "n": "b"}]}))
+
+
+@pytest.mark.parametrize("result_rows,rule", [
+    ("[dict(rows[0]), dict(rows[0])]", "row_count"),
+    ("[dict(rows[0]), dict(rows[0])]", "numeric_sum"),
+    ("[dict(name=row['name'], units=5, _source_row_index=0) for row in rows]", "row_count"),
+    ("[dict(name=row['name'], units=5, _source_row_index=-1) for row in rows]", "row_count"),
+    ("[rows[0], dict(rows[1], _source_row_index=2)]", "numeric_sum"),
+    ("[rows[0], dict(rows[1], _source_row_index=False)]", "row_count"),
+])
+def test_gate_checks_source_identity_even_for_equal_amounts(setup_run, result_rows, rule):
+    runner, package, doc = setup_run
+    rules = doc["nodes"][0]["config"]["conservation_rules"]
+    rules[:] = [r for r in rules if r["kind"] == rule]
+    save_manifest(package, doc)
+    (package / "steps/compute.py").write_text(
+        SCRIPT.replace('"records": rows', f'"records": {result_rows}'), encoding="utf-8")
+    inputs = {"table": [{"v": 5, "units": 5, "n": name} for name in ("A", "B")]}
+    with pytest.raises(ConservationFailureError):
+        runner.run(RunRequest(run_id="lineage", package_dir=package, inputs=inputs))
+    last = runner.db.get_step_events("lineage")[-1]
+    assert (last["node_id"], last["status"]) == ("finish", "failed")
+
+
+@pytest.mark.parametrize("inputs,output", [
+    ([dict(id="A", x=1, y=10), dict(id="B", x=2, y=20)],
+     [dict(id="A", x=1, y=10), dict(id="B", x=1, y=10)]),
+    ([dict(x=1, y=10), dict(x=2, y=20)], [dict(x=3, y=10), dict(x=1, y=20)]),
+])
+def test_gate_allows_rebuilt_rows_with_declared_indices(setup_run, inputs, output):
+    runner, package, doc = setup_run
+    gate, compute, form = doc["nodes"]
+    form["config"] = {"inputs": [{"key": "table", "kind": "records"}]}
+    gate["config"] = dict(source_step="compute", conservation_rules=[dict(kind="row_count")])
+    compute["config"] = {"script": "steps/compute.py"}
+    doc["output_artifacts"] = []
+    save_manifest(package, doc)
+    rows = [dict(row, _source_row_index=i) for i, row in enumerate(output)]
+    (package / "steps/compute.py").write_text(f"def main(ctx):\n    return {{'records': {rows!r}}}\n")
+    request = RunRequest(package_dir=package, inputs={"table": inputs})
+    assert runner.run(request).status == "completed"
+
+
+def test_gate_allows_editable_write_key(setup_run, tmp_path):
+    field = "batch"
+    runner, package, doc = setup_run
+    gate, compute, form = doc["nodes"]
+    form["config"] = {"inputs": [{"key": "table", "kind": "records"}]}
+    gate["config"] = dict(source_step="compute", conservation_rules=[dict(kind="row_count")],
+                          editable_columns=[field])
+    compute["config"] = {"script": "steps/compute.py"}
+    (package / "steps/compute.py").write_text(
+        "def main(ctx):\n    rows = ctx['inputs']['table']\n"
+        f"    rows[1][{field!r}] = 'changed'\n    return dict(records=rows)\n")
+    doc.update(output_artifacts=[], connector_slots=[{"slot": "remote", "required_methods": ["POST"]}])
+    doc["nodes"].append(dict(id="send", type="http_step", depends_on=["finish"], config=dict(
+        connector_slot="remote", method="POST", path="/write", source_step="finish", records_key="passed_rows",
+        operation_key_fields=["series"], idempotency_key_template="item:{row.batch}")))
+    save_manifest(package, doc)
+    runner.environment.bind_connector(ConnectorBinding(
+        slot_name="remote", base_url="http://localhost", allowed_methods=["POST"], allowed_path_prefixes=["/write"],
+        transport_mode="mock", mock_state_path=str(tmp_path / "writes.json")))
+    request = RunRequest(package_dir=package, inputs={"table": [dict(id=i, batch=i, series=i) for i in (1, 2)]})
+    assert runner.run(request).status == "completed"
+
+
+@pytest.mark.parametrize("output", [
+    "[dict(row, _source_row_index=i, value=0, adjusted=True) for i, row in enumerate(rows)]",
+    "[dict(units=sum(row['units'] for row in rows))]",
+])
+def test_numeric_sum_allows_edited_rows_and_aggregation(setup_run, output):
+    runner, package, doc = setup_run
+    doc["nodes"][0]["config"]["conservation_rules"] = [dict(kind="numeric_sum", field="units")]
+    save_manifest(package, doc)
+    (package / "steps/compute.py").write_text(SCRIPT.replace('"records": rows', f'"records": {output}'))
+    inputs = {"table": [{"v": 1, "units": 5, "n": name} for name in ("A", "B")]}
+    assert runner.run(RunRequest(package_dir=package, inputs=inputs)).summary["conservation_passed"]
+
+
+@pytest.mark.parametrize("via_get", [False, True], ids=["form", "get"])
+@pytest.mark.parametrize("states", [("raw", "raw"), ("open", "pending")], ids=["shared-state", "distinct-states"])
+@pytest.mark.parametrize("output,expected_indices", [
+    pytest.param("dict(records=[dict(a), dict(a)])", None, id="copied-twice"),
+    pytest.param("dict(records=[dict(id=r['id'], group=a['group'], amount=r['amount'], state='scored', _source_row_index=i)"
+                 " for i, r in ((1, b), (0, a))])", [1, 0], id="rebuilt-with-valid-edits"),
+    pytest.param("dict(records=[dict(id=r['id'], amount=r['amount']) for r in (b, a)])", [None, None], id="reordered"),
+])
+def test_gate_checks_source_indices_before_write(setup_run, tmp_path, via_get, states, output, expected_indices):
+    runner, package, doc = setup_run
+    gate, compute, form = doc["nodes"]
+    rows = [{"id": i + 1, "group": i, "amount": 5, "state": state} for i, state in enumerate(states)]
+    state = tmp_path / "remote.json"
+    state.write_text(json.dumps({"responses": {"GET /items": {"items": rows}}}))
+    runner.environment.bind_connector(ConnectorBinding(
+        slot_name="remote", base_url="http://localhost", allowed_methods=["GET", "POST"],
+        allowed_path_prefixes=["/items", "/write"], transport_mode="mock", mock_state_path=str(state)))
+    doc.update(output_artifacts=[], connector_slots=[{"slot": "remote"}])
+    form["config"] = {} if via_get else {"inputs": [{"key": "items", "kind": "records"}]}
+    source = 'ctx["inputs"]["items"]'
+    if via_get:
+        doc["nodes"].append(dict(id="read", type="http_step", depends_on=["form"], config=dict(
+            connector_slot="remote", method="GET", path="/items")))
+        compute["depends_on"] = ["read"]
+        source = 'ctx["upstream_outputs"]["read"]["items"]'
+    compute["config"] = {"script": "steps/compute.py"}
+    (package / "steps/compute.py").write_text(
+        f"def main(ctx):\n    a, b = {source}\n    return {output}\n")
+    gate["config"]["conservation_rules"] = [{"kind": "row_count"}, {"kind": "numeric_sum", "field": "amount"}]
+    doc["nodes"].append(dict(id="send", type="http_step", depends_on=["finish"], config=dict(
+        connector_slot="remote", method="POST", path="/write", source_step="finish", records_key="passed_rows")))
+    save_manifest(package, doc)
+    request = RunRequest(run_id="coverage", package_dir=package, inputs={} if via_get else {"items": rows})
+    if expected_indices is not None:
+        assert runner.run(request).status == "completed"
+        saved = runner.db.checkpoints("coverage")["finish"]["context"]
+        assert saved["source_indices"]["passed_rows"] == expected_indices
+        assert json.loads(state.read_bytes())["counts"]["POST /write"] == 2
+    else:
+        with pytest.raises(ConservationFailureError, match="row_count"):
+            runner.run(request)
+        last = runner.db.get_step_events("coverage")[-1]
+        assert (last["node_id"], last["status"]) == ("finish", "failed")
+        assert "POST /write" not in json.loads(state.read_bytes()).get("counts", {})
+
+
+def test_declared_source_indices_survive_a_later_projection(setup_run):
+    runner, package, doc = setup_run
+    gate, compute, form = doc["nodes"]
+    form["config"] = {"inputs": [{"key": "items", "kind": "records"}]}
+    compute["config"] = {"script": "steps/compute.py"}
+    (package / "steps/compute.py").write_text(
+        "def main(ctx):\n    a, b = ctx['inputs']['items']\n"
+        "    return dict(records=[dict(id=row['id'], state='scored', amount=5, _source_row_index=i)\n"
+        "                         for i, row in ((1, b), (0, a))])\n")
+    (package / "steps/project.py").write_text(
+        "def main(ctx):\n    rows = ctx['upstream_outputs']['compute']['records']\n"
+        "    return dict(records=[{k: v for k, v in dict(r).items() if k == 'amount'} for r in rows])\n")
+    doc["nodes"].append(dict(id="project", type="python_step", depends_on=["compute"],
+                             config=dict(script="steps/project.py")))
+    doc["output_artifacts"] = []
+    gate["depends_on"] = ["project"]
+    gate["config"] = dict(source_step="project", conservation_rules=[dict(kind="row_count")])
+    save_manifest(package, doc)
+    request = RunRequest(run_id="chain", package_dir=package,
+                         inputs={"items": [dict(id=k, amount=5, state="raw") for k in ("A", "B")]})
+    runner.run(request)
+    assert runner.db.checkpoints("chain")["finish"]["context"]["source_indices"]["passed_rows"] == [1, 0]
 
 
 @pytest.mark.parametrize(("fields", "expected_error"), [

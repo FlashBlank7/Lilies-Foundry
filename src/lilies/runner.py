@@ -30,7 +30,8 @@ from .environment import ConnectorBinding, EnvironmentStore, reject_secret
 from .http_step import AmbiguousHttpOutcomeError, HttpDisconnectError, HttpStepExecutor
 from .manifest import (
     ColumnMappingSchema, ColumnSpec, GateStepConfig, HttpStepConfig, InputFormConfig, LoadedPackage,
-    LlmStepConfig, NodeType, ParameterSpec, PythonStepConfig, ResumeIntegrityError, WorkflowNode, compute_package_digest, load_package,
+    LlmStepConfig, NodeType, ParameterSpec, PythonStepConfig, ResumeIntegrityError, WorkflowNode,
+    compute_package_digest, load_package,
 )
 from .model_host import (ContractHashMismatchError, LiliesModelHost, ModelOutputError, ModelRegistry,
                          ModelUnavailableError, evaluate_contract_health)
@@ -47,6 +48,42 @@ class ResumeConflictError(RuntimeError):
 
 class ConservationAssertionError(ValueError):
     """A gate could not account for its rows or numeric values."""
+
+
+class ConservationFailureError(ConservationAssertionError):
+    """Tracked output rows do not conserve their source identities."""
+
+
+def _review_write_key(config, key, wire, indices, rows):
+    if config.idempotency_key_template is not None:
+        return wire
+    if config.operation_key_fields or config.source_step is None:
+        return key
+    position = int(key)
+    if not 0 <= position < len(indices) or indices[position] is None:
+        raise ResumeConflictError("write requires a unique frozen row identity")
+    return json.dumps([rows[position].get("_lilies_source_table"), indices[position]])
+
+
+class _ReviewWrites(HttpStepExecutor):
+    """Keep the wire key and receipt of each previously dispatched frozen row."""
+
+    def __init__(self, executor, previous, indices, rows):
+        super().__init__(executor.db, executor.http)
+        self.mock = executor.mock
+        self.previous = previous
+        self.indices = indices
+        self.rows = rows
+
+    def _write(self, config, binding, run_id, node_id, key, operation_id, wire, query, body, *, bound_secrets):
+        identity = _review_write_key(config, key, wire, self.indices, self.rows)
+        prior = self.previous.get(identity)
+        if prior is not None:
+            self.db.inherit_operation(run_id, node_id, operation_id, key, prior["operation_id"])
+            if config.idempotency_key_template is None:
+                wire = prior["wire_idempotency_key"]
+        return super()._write(config, binding, run_id, node_id, key, operation_id, wire, query, body,
+                              bound_secrets=bound_secrets)
 
 
 def _safe_failure(exc: Exception, secrets: tuple[str, ...]) -> Exception:
@@ -424,6 +461,20 @@ class _Inputs:
     params: Record = field(default_factory=dict)
     files: dict[str, Path] = field(default_factory=dict)
     totals: dict[str, _TableTotals] = field(default_factory=dict)
+    http_tables: set[str] = field(default_factory=set)
+
+    def measure_get(self, node_id, output, baselines, context):
+        rows = output.get("items")
+        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+            if node_id in self.tables:
+                raise WorkflowInputError("GET table name conflicts with an upstream table")
+            self.tables[node_id] = rows
+            self.http_tables.add(node_id)
+            headers = {key for row in rows for key in row}
+            if not rows:
+                headers = {key for columns in baselines for key in columns}
+            self.totals[node_id] = _TableTotals.from_records(rows, headers, baselines)
+            context.update(source_table=node_id, source_indices={"items": list(range(len(rows)))})
 
     def checkpoint(self) -> dict:
         return {"files": {key: str(path.absolute()) for key, path in self.files.items()},
@@ -440,6 +491,7 @@ class _Inputs:
         return cls(output["inputs"], output["params"], {k: Path(v) for k, v in context["files"].items()}, totals)
 
     def include(self, other: _Inputs) -> None:
+        self.http_tables.update(other.http_tables)
         for current, incoming in ((self.tables, other.tables), (self.params, other.params),
                                   (self.files, other.files), (self.totals, other.totals)):
             for key in current.keys() & incoming.keys():
@@ -580,11 +632,15 @@ def _sum_field(rows: list[Record], key: str, columns: tuple[str, ...] = (),
     return total
 
 
+def _matches_source(row: Record, candidate: Record) -> bool:
+    columns = tuple((candidate.keys() & row.keys()).difference(_SOURCE_INDEX_FIELDS, ("_lilies_source_table",)))
+    return bool(columns) and _operand_key(row, columns) == _operand_key(candidate, columns)
+
+
 def _matching_source_index(row: Record, inputs: list[Record]) -> int:
     match = -1
     for index, candidate in enumerate(inputs):
-        shared = candidate.keys() & row.keys()
-        if shared and all(type(candidate[key]) is type(row[key]) and candidate[key] == row[key] for key in shared):
+        if _matches_source(row, candidate):
             if match >= 0:
                 return -1
             match = index
@@ -593,45 +649,59 @@ def _matching_source_index(row: Record, inputs: list[Record]) -> int:
 
 def _source_index(row: Record, index: int, indices: Sequence[Optional[int]]) -> Optional[int]:
     origin = indices[index] if indices else None
-    if origin is None:
-        field = next((name for name in _SOURCE_INDEX_FIELDS if name in row), None)
-        if field is None:
-            return None
-        origin = row[field]
-    if type(origin) is not int or origin < 0:
-        raise WorkflowInputError("source_row_index must be a non-negative integer")
+    if origin is not None and (type(origin) is not int or origin < 0):
+        raise ConservationFailureError("source_row_index must be a non-negative integer")
+    for name in _SOURCE_INDEX_FIELDS:
+        if name in row:
+            value = row[name]
+            if type(value) is not int or value < 0:
+                raise ConservationFailureError("source_row_index must be a non-negative integer")
+            if origin is not None and value != origin:
+                raise ConservationFailureError("row_count or numeric_sum found inconsistent source row indices")
+            origin = value
     return origin
 
 
 def _gate(config: GateStepConfig, source: Record, data: _Inputs,
-          source_indices: Sequence[Optional[int]], source_table: Optional[str] = None) -> tuple[Record, list[Record], dict]:
+          source_indices: Sequence[Optional[int]], source_table: Optional[str]) -> tuple[Record, list[Record], dict]:
     records = source.get(config.records_key)
     if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
         raise ConservationAssertionError(f"expected a list of records at {config.records_key!r}")
     passed_indices = []
     quarantine = []
-    origins = []
     # Prefer the named table, otherwise use the first declared, supplied input.
-    key = source_table or (config.records_key if config.records_key in data.totals else next(iter(data.totals), None))
-    primary = data.totals.get(key)
+    table_key = source_table or (config.records_key if config.records_key in data.totals else next(iter(data.totals), None))
+    if source_table is None and data.http_tables and len(data.tables) > 1:
+        table_key = None
+    row_tables = set()
+    origins = []
+    seen = set()
     for index, row in enumerate(records):
         origin = _source_index(row, index, source_indices)
+        row_table = row.get("_lilies_source_table", table_key)
+        if "_lilies_source_table" in row and (not isinstance(row_table, str) or row_table not in data.tables
+                                              or source_table is not None and row_table != source_table):
+            raise WorkflowInputError("invalid _lilies_source_table on gate row")
+        row_tables.add(row_table)
         if row.get(config.quarantine_flag_field):
-            if origin is None:
-                origin = _matching_source_index(row, data.tables.get(key, []))
-            if primary is not None and origin >= primary.row_count:
-                raise WorkflowInputError("source_row_index exceeds the primary input size")
+            if origin is None or (row_table is None and data.http_tables):
+                origin = _matching_source_index(row, data.tables.get(row_table, []))
             reason = str(row.get(config.quarantine_reason_field) or "").strip() or "unspecified"
             quarantine.append(dict(row_index=index, source_row_index=origin, reason=reason, raw_row=row,
                                    editable_columns=config.editable_columns))
         else:
             passed_indices.append(index)
+        if row_table is not None and origin not in (None, -1):
+            identity = (row_table, origin)
+            if origin >= data.totals[row_table].row_count or identity in seen:
+                raise ConservationFailureError("row_count or numeric_sum found repeated or invalid source row indices")
+            seen.add(identity)
         origins.append(None if origin == -1 else origin)
-    indices = passed_indices + [entry["row_index"] for entry in quarantine]
-    if len(indices) != len(records) or set(indices) != set(range(len(records))):
-        raise ConservationAssertionError("gate did not account for every row exactly once")
     passed = [records[i] for i in passed_indices]
     rejected = [entry["raw_row"] for entry in quarantine]
+    if row_tables:
+        table_key = row_tables.pop() if len(row_tables) == 1 else None
+    primary = data.totals.get(table_key)
     for rule in config.conservation_rules:
         if rule.kind == "row_count":
             if primary is None:
@@ -712,83 +782,100 @@ _TRACKED_STEP = '''
 def main(context):
     """Sandbox entry point. Keep lineage out of business columns and generated reports."""
     import runpy
-    from collections import Counter
+    from collections.abc import KeysView
 
     class Column(str):
-        __slots__ = ("source_index",)
+        __slots__ = ("origin",)
 
-    # A dict copy retains its keys, including after ordinary cell assignments.
-    # String keys serialize normally in business JSON, CSV and spreadsheet writers.
-    original_rows = {}
+    class CopyKeys(KeysView):
+        def __iter__(self):
+            return (Column(key) for key in self._mapping)
 
-    def track(row, index):
-        cells = list(row.items())
-        row.clear()
-        for key, value in cells:
-            column = Column(key)
-            column.source_index = index
-            row[column] = value
-        original_rows[id(row)] = (row, index)
+    class TrackedRow(dict):
+        # Use the mapping protocol for dict(row) and {**row}. Iterating a row
+        # for its column names alone carries no provenance from its values.
+        def __iter__(self):
+            return super().__iter__()
+
+        def keys(self):
+            return CopyKeys(self)
+
+        def copy(self):
+            return dict(self)
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(key, Column):
+                key.origin = self.origin
+            return value
+
+    def track(row, index, table=None):
+        row = TrackedRow(row)
+        row.origin = (table, index)
+        return row
 
     def track_tables(tables):
-        for rows in tables.values():
+        for table, rows in tables.items():
             for index, row in enumerate(rows):
-                track(row, index)
+                rows[index] = track(row, index, table)
 
-    def copied_index(row):
-        indices = {key.source_index for key in row if isinstance(key, Column)}
-        if len(indices) == 1:
-            return indices.pop()
-        return None
+    def copied_origin(row):
+        if isinstance(row, TrackedRow):
+            return row.origin
+        origins = {key.origin for key in row if isinstance(key, Column) and hasattr(key, "origin")}
+        return origins.pop() if len(origins) == 1 else (None, None)
 
+    index_fields = context.pop("_lilies_index_fields")
     script = context.pop("_lilies_step")
     track_tables(context["inputs"])
     for parent in context.pop("_lilies_forms"):
         track_tables(context["upstream_outputs"][parent]["inputs"])
     for parent, fields in context.pop("_lilies_origins").items():
         for field, indices in fields.items():
-            for row, index in zip(context["upstream_outputs"][parent][field], indices):
+            rows = context["upstream_outputs"][parent][field]
+            for position, (row, index) in enumerate(zip(rows, indices)):
                 if index is not None and isinstance(row, dict):
-                    track(row, index)
+                    rows[position] = track(row, index)
     output = runpy.run_path(script)["main"](context)
     if not isinstance(output, dict):
         raise TypeError("main(context) must return a dict")
     lineage = {}
+    tables = set()
     for field, rows in output.items():
         if isinstance(rows, list) and rows and all(isinstance(row, dict) for row in rows):
-            copied = [copied_index(row) for row in rows]
-            frequency = Counter(copied)
-            indices = []
-            for row, index in zip(rows, copied):
-                if id(row) in original_rows:
-                    index = original_rows[id(row)][1]
-                elif any(key in ("_lilies_source_row_index", "source_row_index", "_source_row_index")
-                         and not isinstance(key, Column) for key in row):
-                    index = row.get("_lilies_source_row_index", row.get("source_row_index", row.get("_source_row_index")))
-                    if type(index) is not int or index < 0:
-                        raise ValueError("source_row_index must be a non-negative integer")
-                elif frequency[index] > 1:
-                    # Tabular transforms can reuse one row's column names for the whole batch.
-                    index = None
-                indices.append(index)
+            origins = [copied_origin(row) for row in rows]
+            tables.update(table for table, _ in origins)
+            indices = [next((row[key] for key in index_fields if key in row), index)
+                       for row, (_, index) in zip(rows, origins)]
             if any(index is not None for index in indices):
                 lineage[field] = indices
-    return {"output": output, "source_indices": lineage}
+    provenance = {"source_indices": lineage}
+    if len(tables) == 1 and None not in tables:
+        provenance["source_table"] = tables.pop()
+    return {"output": output, "context": provenance}
 '''
 
 
-def _python_source_table(node, output, contexts, tables, context):
+def _python_source_table(node, output, contexts, tables, http_tables, context):
     if "_lilies_source_table" in output:
         table = output["_lilies_source_table"]
         if not isinstance(table, str) or table not in tables:
             raise WorkflowInputError("unknown _lilies_source_table in Python output")
+        if "source_table" in context and table != context["source_table"]:
+            raise ConservationFailureError("row_count or numeric_sum found a conflicting declared source table")
+    elif "source_table" in context:
+        # Direct input copies identify their measured table even after a different parent's gate.
+        return
     else:
         sources = {contexts[parent]["source_table"] for parent in node.depends_on if "source_table" in contexts[parent]}
         if not sources:
             return
-        if len(sources) != 1:
+        if http_tables.intersection(tables):
+            for parent in node.depends_on:
+                sources.update(contexts[parent].get("totals", {}))
+        elif len(sources) != 1:
             raise WorkflowInputError("multiple source tables require an explicit _lilies_source_table")
-        table = sources.pop()
+        table = sources.pop() if len(sources) == 1 else None
     context["source_table"] = table
 
 
@@ -919,7 +1006,7 @@ class WorkflowRunner:
         script = package.package_dir / config.script
         target = "/mnt/package/step.py"
         mounts[target] = script
-        payload.update(_lilies_step=target if docker else str(script),
+        payload.update(_lilies_index_fields=_SOURCE_INDEX_FIELDS, _lilies_step=target if docker else str(script),
                        _lilies_forms=[p for p in upstream if "totals" in contexts[p]],
                        _lilies_origins={p: contexts[p]["source_indices"] for p in upstream if "source_indices" in contexts[p]})
         with tempfile.TemporaryDirectory(dir=staging) as temporary:
@@ -942,18 +1029,22 @@ class WorkflowRunner:
             if spec.path_key in output:
                 path = _artifact_file(directory, output[spec.path_key])
                 artifacts.append((spec.name, spec.kind, str(path), *_file_digest(path)))
-        return output, artifacts, result.output["source_indices"]
+        return output, artifacts, result.output["context"]
 
     def run(self, request: RunRequest, on_event: Optional[Callable[[Record], None]] = None) -> RunResult:
         _, execute = self.prepare_run(request, on_event)
         return execute()
 
+    def load_run_package(self, directory: Path, *, require_active: bool = True) -> tuple[LoadedPackage, str]:
+        with self.db.connect(read_only=True) as conn:
+            conn.execute("BEGIN")
+            return self.db.load_installation(conn, directory, require_active=require_active)
+
     def prepare_run(self, request: RunRequest, on_event: Optional[Callable[[Record], None]] = None, *,
                     parent_run_id: Optional[str] = None, reviews: Optional[dict[int, tuple[str, Record]]] = None,
                     expected_sha256: Optional[str] = None, replay: Optional[Record] = None,
                     background: bool = False) -> tuple[str, Callable[[], RunResult]]:
-        package = load_package(request.package_dir)
-        package_digest = compute_package_digest(package.package_dir, expected_manifest=package.manifest_sha256)
+        package, package_digest = self.load_run_package(request.package_dir, require_active=parent_run_id is None)
         if expected_sha256 is not None and expected_sha256 != package_digest:
             raise ResumeIntegrityError("package content changed")
         manifest = package.manifest
@@ -968,11 +1059,14 @@ class WorkflowRunner:
                 except (ModelUnavailableError, ValueError, FileNotFoundError) as error:
                     if not background:
                         self.db.create_run(run_id, manifest.package_id, manifest.version, self.sandbox.config.mode.value,
-                                           status="failed", package_dir=str(package.package_dir),
+                                           status="failed", package_dir=str(package.package_dir), manifest_sha256=package_digest,
+                                           fresh_admission=parent_run_id is None,
                                            preflight_failure=(node.id, node.type, str(error)))
                         error.run_id = run_id
                     raise
         bindings = self.environment.bindings(manifest.connector_slots)
+        if parent_run_id is not None and self._scopes(bindings) != self.db.get_run(parent_run_id)["request_snapshot"]["scopes"]:
+            raise ResumeIntegrityError("connector scope changed")
         inputs = {key: str(Path(value).absolute()) if isinstance(value, (Path, str)) else _clean(value)
                   for key, value in request.inputs.items()}
         snapshot = dict(inputs=inputs, params=request.params, column_mappings=request.column_mappings,
@@ -987,7 +1081,7 @@ class WorkflowRunner:
         self.db.create_run(run_id, manifest.package_id, manifest.version, self.sandbox.config.mode.value,
                            status="running", manifest_sha256=package_digest,
                            package_dir=str(package.package_dir), request_snapshot=snapshot, claim_token=claim_token,
-                           parent_run_id=parent_run_id, reviews=reviews)
+                           parent_run_id=parent_run_id, reviews=reviews, fresh_admission=parent_run_id is None)
 
         def execute() -> RunResult:
             with self.db.worker_lease(run_id, claim_token):
@@ -1007,6 +1101,10 @@ class WorkflowRunner:
         replay, versions = {}, {}
         origins: dict[str, dict[str, set[str]]] = {}
         contexts = {key: checkpoint["context"] for key, checkpoint in checkpoints.items()}
+        get_tables = set()
+        operations = {}
+        for operation in self.db.get_operations(run_id):
+            operations.setdefault(operation["node_id"], []).append(operation)
         for node in package.manifest.topological_order():
             tables: dict[str, set[str]] = {}
             for dep in node.depends_on:
@@ -1022,8 +1120,32 @@ class WorkflowRunner:
                                                          for key, totals in context["totals"].items()})
                 for key in saved["output"]["inputs"]:
                     tables.setdefault(key, set()).add(node.id)
+            elif node.type == NodeType.http_step and node.config["method"] == "GET":
+                saved = checkpoints.get(node.id)
+                if saved is None:
+                    raise ResumeConflictError("missing frozen GET response")
+                output = saved["output"]
+                replay[node.id] = {"output": output}
+                rows = output.get("items")
+                if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                    get_tables.add(node.id)
+                    tables.setdefault(node.id, set()).add(node.id)
+                    contexts[node.id].update(source_table=node.id, source_indices={"items": list(range(len(rows)))})
+            elif node.type == NodeType.http_step and get_tables.intersection(tables) and node.id in operations:
+                prior = {}
+                cfg = node.typed_config()
+                source = contexts.get(cfg.source_step, {})
+                field = cfg.records_key or "records"
+                indices = source.get("source_indices", {}).get(field, [])
+                rows = checkpoints[cfg.source_step]["output"].get(field, []) if cfg.source_step else []
+                for op in operations[node.id]:
+                    identity = _review_write_key(cfg, op["operation_key"], op["wire_idempotency_key"], indices, rows)
+                    if identity in prior:
+                        raise ResumeConflictError("ambiguous prior write identity")
+                    prior[identity] = {k: op[k] for k in ("operation_id", "wire_idempotency_key")}
+                replay[node.id] = {"operations": prior}
             elif node.type == NodeType.python_step and node.id in checkpoints and "source_table" not in contexts[node.id]:
-                _python_source_table(node, checkpoints[node.id]["output"], contexts, tables, contexts[node.id])
+                _python_source_table(node, checkpoints[node.id]["output"], contexts, tables, get_tables, contexts[node.id])
             origins[node.id] = tables
         nodes = {n.id: n for n in package.manifest.nodes}
         for row in self.db.get_quarantine_rows(run_id):
@@ -1032,31 +1154,47 @@ class WorkflowRunner:
             gate = nodes[row["node_id"]].config
             source = origins[gate["source_step"]]
             context = checkpoints[gate["source_step"]]["context"]
-            key = context.get("source_table")
+            key = row["raw_row"].get("_lilies_source_table", context.get("source_table"))
             if key is None:
+                if get_tables.intersection(source) and len(source) > 1:
+                    raise ResumeConflictError("reviewed row has no unique source table")
                 key = gate["records_key"] if gate["records_key"] in source else next(iter(source), None)
+            if key not in source or len(source[key]) != 1:
+                raise ResumeConflictError("reviewed row has no unique source table")
+            form_id, = source[key]
+            form = replay[form_id]
+            is_get = nodes[form_id].type == NodeType.http_step
+            records = form["output"]["items"] if is_get else form["tables"][key]
             index = row["source_row_index"]
-            if key is not None and index != _STORED_UNMAPPED_SOURCE_INDEX:
+            if index != _STORED_UNMAPPED_SOURCE_INDEX:
                 # Older runs could persist an output position as the source index.
                 lineage = context.get("source_indices", {}).get(gate["records_key"], ())
-                if _source_index(row["raw_row"], row["row_index"], lineage) is None:
-                    index = _matching_source_index(row["raw_row"], replay[next(iter(source[key]))]["tables"][key])
-            if index in (-1, _STORED_UNMAPPED_SOURCE_INDEX):
+                origin = _source_index(row["raw_row"], row["row_index"], lineage)
+                if origin is None:
+                    index = _matching_source_index(row["raw_row"], records)
+                elif origin != index:
+                    raise ResumeConflictError("reviewed row has inconsistent source indices")
+                elif is_get and lineage.count(origin) > 1:
+                    batch = checkpoints[gate["source_step"]]["output"][gate["records_key"]]
+                    if sum(i == origin and r.get("_lilies_source_table", key) == key for i, r in zip(lineage, batch)) > 1:
+                        raise ResumeConflictError("reviewed row has repeated source indices")
+            if not 0 <= index < len(records) or index == _STORED_UNMAPPED_SOURCE_INDEX:
                 raise ResumeConflictError("reviewed row could not be mapped to a unique input row")
-            if key is None:
-                raise WorkflowInputError("reviewed row has no matching primary input")
-            for form_id in source[key]:
-                form = replay[form_id]
-                if index >= len(form["tables"][key]):
-                    raise WorkflowInputError("reviewed row has no matching primary input")
-                changes = form["edits"].setdefault(key, {}).setdefault(str(index), {})
-                for column, value in row["edited_values"].items():
-                    if column in changes and changes[column] != value:
-                        raise WorkflowInputError("conflicting reviews for the same input cell")
-                    changes[column] = value
+            changes = form.setdefault("edits", {}).setdefault(key, {}).setdefault(str(index), {})
+            for column, value in row["edited_values"].items():
+                if column not in gate["editable_columns"]:
+                    raise WorkflowInputError("updates must contain only declared editable columns")
+                if column in changes and changes[column] != value:
+                    raise WorkflowInputError("conflicting reviews for the same input cell")
+                changes[column] = value
             versions[row["id"]] = (row["updated_at"], row["edited_values"])
         if not versions:
             raise WorkflowInputError("no reviewed rows to resubmit")
+        for node in package.manifest.nodes:
+            if node.type == NodeType.http_step and node.config["method"] == "GET":
+                frozen = replay[node.id]
+                for index, updates in frozen.pop("edits", {}).get(node.id, {}).items():
+                    frozen["output"]["items"][int(index)].update(updates)
         request = RunRequest(package_dir=package.package_dir, inputs=snapshot["inputs"], params=snapshot["params"],
                              column_mappings=snapshot["column_mappings"], sheet_selections=snapshot.get("sheet_selections", {}),
                              output_dir=snapshot["output_dir"])
@@ -1181,10 +1319,13 @@ class WorkflowRunner:
                         metrics[node.id] = saved["metrics"]
                         if isinstance(config, InputFormConfig):
                             data.include(_Inputs.restore(saved["output"], saved["context"]))
+                        elif isinstance(config, HttpStepConfig) and config.method == "GET":
+                            data.measure_get(node.id, saved["output"], baselines, saved["context"])
                         elif isinstance(config, PythonStepConfig):
                             missing_artifacts.difference_update(saved["output"])
                             if "source_table" not in saved["context"]:
-                                _python_source_table(node, saved["output"], contexts, data.tables, saved["context"])
+                                _python_source_table(node, saved["output"], contexts, data.tables, data.http_tables,
+                                                     saved["context"])
                         elif isinstance(config, GateStepConfig):
                             passed_count = saved["metrics"]["rows_out"]
                             quarantine_count = saved["metrics"]["rows_quarantined"]
@@ -1206,21 +1347,34 @@ class WorkflowRunner:
                         counts = [metrics[parent]["rows_out"] for parent in parents]
                         rows_in = sum(counts) if None not in counts else None
                         attempt = f"step-{index}-{uuid.uuid4().hex}" if resume else f"step-{index}"
-                        output, artifacts, context["source_indices"] = self._python(
+                        output, artifacts, context = self._python(
                             config, package, data, parents, directory / attempt, staging, contexts)
-                        _python_source_table(node, output, contexts, data.tables, context)
+                        _python_source_table(node, output, contexts, data.tables, data.http_tables, context)
                         missing_artifacts.difference_update(output)
                         records = output.get("records")
                         rows_out = len(records) if isinstance(records, list) else None
                     elif isinstance(config, LlmStepConfig):
                         output, context, rows_in, rows_out = self._llm(config, package, data, parents, contexts)
                     elif isinstance(config, HttpStepConfig):
-                        output = self.http.execute(config, bindings[config.connector_slot], run_id, node.id,
-                                                   parents, data.params, bound_secrets=bound_secrets)
+                        if config.method == "GET" and replay is not None:
+                            if node.id not in replay:
+                                raise ResumeConflictError("missing frozen GET response")
+                            output = replay[node.id]["output"]
+                        else:
+                            executor = self.http
+                            if replay and node.id in replay:
+                                field = config.records_key or "records"
+                                indices = contexts.get(config.source_step, {}).get("source_indices", {}).get(field, [])
+                                rows = parents.get(config.source_step, {}).get(field, [])
+                                executor = _ReviewWrites(self.http, replay[node.id]["operations"], indices, rows)
+                            output = executor.execute(config, bindings[config.connector_slot], run_id, node.id,
+                                                      parents, data.params, bound_secrets=bound_secrets)
+                        if config.method == "GET":
+                            data.measure_get(node.id, output, baselines, context)
                         records = output.get("records", output.get("items"))
                         rows_out = len(records) if isinstance(records, list) else None
                         rows_in = rows_out if config.source_step else None
-                        if config.source_step:
+                        if config.method != "GET" and config.source_step:
                             if "source_table" in contexts[config.source_step]:
                                 context["source_table"] = contexts[config.source_step]["source_table"]
                             indices = contexts[config.source_step].get("source_indices", {}).get(config.records_key or "records")

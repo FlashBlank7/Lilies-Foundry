@@ -326,6 +326,90 @@ def test_resume_verifies_entire_package(tmp_path, package, relative):
     assert runner.db.get_run(run_id)["status"] == "failed"
 
 
+def test_version_install_activation_and_historical_recovery(tmp_path, capsys):
+    from lilies.api import create_app
+    from lilies.cli import main as appliance_cli
+    from lilies.model_host import probe_model_environment
+    from test_workbench_api import bind_http_batch, exchange, http_batch
+
+    source, doc = http_batch(tmp_path / "source")
+    data, packages = tmp_path / "data", tmp_path / "packages"
+    bundle = tmp_path / "first"
+    first = export_offline_bundle(source, tmp_path, bundle)
+    assert import_offline_bundle(bundle, data, packages) == first
+    original = packages / source.name
+    original_digest = compute_package_digest(original)
+    app = create_app(data, SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV), packages_dir=packages)
+    api = "/api/v1"
+    state = tmp_path / "remote.json"
+    binding = bind_http_batch(app, state, interrupt=True)
+    code, error, _ = exchange(app, "POST", api + "/runs", dict(package_id="alpha-batch", inputs={}))
+    assert code == 500
+    run = api + "/runs/" + error["detail"]["run_id"]
+    assert exchange(app, "GET", run)[1]["status"] == "interrupted"
+
+    doc.update(version="1.1.0", name="Updated")
+    doc["nodes"].append(dict(id="extra", type="input_form", config={}))
+    pin = BlobStore(tmp_path).ingest_bytes(b"fixture")
+    doc["model_slots"] = [dict(slot="extra", filename="extra.bin", sha256=pin.sha256)]
+    write(source / "manifest.json", doc)
+    upgrade = tmp_path / "second.tar"
+    second = export_offline_bundle(source, tmp_path, upgrade)
+    install = ["import-bundle", upgrade, "--data-dir", data, "--packages-dir", packages]
+    def catalog():
+        code, body, _ = exchange(app, "GET", api + "/packages")
+        assert code == 200 and not body["errors"]
+        return body
+
+    assert invoke(capsys, *install, "--no-activate") == second
+    assert [p["version"] for p in catalog()["packages"]] == ["1.0.0"]
+    assert invoke(capsys, *install) == invoke(capsys, *install) == second
+    active, = catalog()["packages"]
+    path = packages / ".versions/alpha-batch/1.1.0" / source.name
+    assert active["version"] == "1.1.0" and Path(active["package_dir"]) == path
+    code, guide, _ = exchange(app, "POST", api + "/copilot/chat", dict(message="填参引导",
+                             context=dict(package_id="alpha-batch")))
+    assert code == 200 and set(guide["tool_trace"][0]["result"]) == {"form", "extra"}
+    assert compute_package_digest(original) == original_digest
+    assert exchange(app, "GET", api + "/environments/connectors")[1]["connectors"] == [binding]
+    cli = ["--data-dir", str(data)]
+    probe = ["model", "probe", "--packages-dir", str(packages)]
+    assert appliance_cli(cli + probe) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report == exchange(app, "GET", api + "/models/probe")[1] == probe_model_environment(data, packages_dir=packages)
+    assert report["packages"]["alpha-batch"]["required_slots"] == ["extra"]
+
+    state_doc = json.loads(state.read_bytes())
+    state_doc["responses"] = {}
+    state.write_text(json.dumps(state_doc))
+    assert exchange(app, "POST", run + "/resume")[0] == 200
+    history = exchange(app, "GET", run + "?compact=true")[1]
+    assert history["package"]["version"] == "1.0.0" and Path(history["package"]["package_dir"]) == original
+    assert [n["id"] for n in history["package"]["nodes"]] == ["form", "read", "apply", "gate", "send"]
+    row, = exchange(app, "GET", run + "/quarantine")[1]
+    assert exchange(app, "PATCH", run + "/quarantine/" + str(row["id"]), dict(updates={"value": 7}))[0] == 200
+    code, child, _ = exchange(app, "POST", run + "/quarantine/rerun", {})
+    assert code == 200 and child["summary"]["passed_count"] == 2
+    child_info = exchange(app, "GET", api + "/runs/" + child["run_id"])[1]
+    assert child_info["package_version"] == "1.0.0" and child_info["package_dir"] == str(original)
+    assert json.loads(state.read_bytes())["counts"] == {"GET /items": 1, "GET /check": 1, "POST /write": 2}
+
+    (source / "steps/apply.py").write_text("# changed\n")
+    changed = tmp_path / "changed"
+    export_offline_bundle(source, tmp_path, changed)
+    with pytest.raises(ValueError, match="different package"):
+        import_offline_bundle(changed, data, packages)
+    assert catalog()["packages"] == [active]
+    options = ["--packages-dir", str(packages)]
+    assert appliance_cli(cli + ["package", "activate", "alpha-batch", "1.0.0", *options]) == 0
+    selected = json.loads(capsys.readouterr().out)["installed_versions"]
+    assert appliance_cli(cli + ["package", "versions", "alpha-batch", *options]) == 0
+    assert json.loads(capsys.readouterr().out)["installed_versions"] == selected == catalog()["installed_versions"]
+    assert {(v["version"], v["active"]) for v in selected} == {("1.0.0", True), ("1.1.0", False)}
+    assert [p["package_dir"] for p in catalog()["packages"]] == [str(original)]
+    assert probe_model_environment(data, packages_dir=packages)["packages"]["alpha-batch"]["required_slots"] == []
+
+
 def test_runtime_and_teacher_use_same_explicit_draft(tmp_path, records):
     schema = {"$schema": "http://json-schema.org/draft-03/schema#", "disallow": "object",
               "type": "object", "required": ["value"],

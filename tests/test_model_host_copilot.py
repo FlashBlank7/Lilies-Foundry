@@ -731,6 +731,48 @@ def test_probe_catalog_excludes_external_package_and_manifest(tmp_path, monkeypa
     assert set(packages) == {"sample"} and packages["sample"]["required_slots"] == ["semantic"]
 
 
+@pytest.mark.parametrize("legacy_registry", [False, True])
+def test_probe_cli_checks_installation_path_before_trusting_manifest_id(tmp_path, capsys, legacy_registry):
+    from foundry.compiler import export_offline_bundle, import_offline_bundle
+
+    data, catalog = tmp_path / "data", tmp_path / "packages"
+    args = ["--data-dir", str(data), "model", "probe", "--packages-dir", str(catalog), "--json"]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["packages"] == {}
+    assert not data.exists()
+
+    source, doc = sample(tmp_path / "source")
+    doc["nodes"] = doc["nodes"][:1]
+    for version in ("1.0.0", "1.1.0"):
+        doc["version"] = version
+        (source / "manifest.json").write_text(json.dumps(doc))
+        bundle = tmp_path / version
+        export_offline_bundle(source, tmp_path, bundle)
+        import_offline_bundle(bundle, data, catalog)
+
+    previous = catalog / source.name / "manifest.json"
+    old = json.loads(previous.read_bytes())
+    assert old["version"] == "1.0.0"
+    old["package_id"] = "unseen"
+    previous.chmod(0o644)
+    previous.write_text(json.dumps(old))
+    if legacy_registry:
+        with Database(data / "lilies.db").connect() as conn:
+            conn.execute("DROP TABLE package_installations")
+    registry_files = {p.name: p.stat().st_mtime_ns for p in data.glob("lilies.db*")}
+    assert main(args) == 0
+    assert {p.name: p.stat().st_mtime_ns for p in data.glob("lilies.db*")} == registry_files
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert {name for name, report in packages.items() if report["runnable"]} == {"sample"}
+    assert packages["sample"]["runnable_in_lite"]
+    assert "unseen" not in packages
+    assert main(["--data-dir", str(data), "package", "versions", "sample", "--packages-dir", str(catalog)]) == 0
+    versions = json.loads(capsys.readouterr().out)["installed_versions"]
+    assert [v["version"] for v in versions if v["active"]] == ["1.1.0"]
+    assert main(["--data-dir", str(data), "package", "versions", "unseen", "--packages-dir", str(catalog)]) == 0
+    assert not any(v["active"] for v in json.loads(capsys.readouterr().out)["installed_versions"])
+
+
 def test_probe_cli_catalog_matches_api(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     monkeypatch.setenv("LILIES_DATA_DIR", str(tmp_path))

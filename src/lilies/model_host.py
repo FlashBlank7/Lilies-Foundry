@@ -860,13 +860,14 @@ def _llama_adapter_id(opener, binding, timeout):
 def probe_model_environment(home_dir, timeout_s=2.0, *, packages_dir=None):
     """Inspect deployed slots using read-only storage and small HTTP inventories."""
     from contextlib import closing
-    from .manifest import NodeType, load_package
+    from .manifest import NodeType, installed_packages, package_is_active
 
     home = Path(home_dir)
     store = BlobStore(home, create=False)
     db = home / "lilies.db"
     models, adapters, registered_paths, slots = {}, {}, set(), {}
     packages = {}
+    pointers = {}
     if db.is_file():
         # An immutable snapshot avoids creating WAL sidecars on an idle database.
         wal = Path(str(db) + "-wal")
@@ -875,7 +876,10 @@ def probe_model_environment(home_dir, timeout_s=2.0, *, packages_dir=None):
         uri = db.resolve().as_uri() + ("?mode=ro" if wal.exists() else "?mode=ro&immutable=1")
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")  # Read active pointers and their installation pins from one snapshot.
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "active_packages" in tables:
+                pointers = Database.active_packages(conn)
             if "registered_packages" in tables:
                 for (rowid,) in conn.execute("SELECT rowid FROM registered_packages"):
                     try:
@@ -949,25 +953,15 @@ def probe_model_environment(home_dir, timeout_s=2.0, *, packages_dir=None):
     if packages_dir is None:
         packages_dir = os.getenv("LILIES_PACKAGES_DIR")
     catalog = Path(packages_dir) if packages_dir is not None else home / "packages"
-    deployed = set()
-    try:
-        catalog = catalog.resolve()
-        entries = registered_paths.union(catalog.glob("*.lilies"))
-    except Exception as exc:
-        packages[str(catalog)] = dict(error=str(exc), runnable=False, runnable_in_lite=False)
-        entries = set()
-    for entry in entries:
-        try:
-            path = entry.resolve(strict=True)
-            if (path != catalog and path.is_relative_to(catalog) and path.is_dir()
-                    and (path / "manifest.json").resolve().is_relative_to(catalog)):
-                deployed.add(path)
-        except Exception as exc:
-            packages[str(entry)] = dict(error=str(exc), runnable=False, runnable_in_lite=False)
+    deployed, errors = installed_packages(catalog, registered_paths)
+    packages.update({path: dict(error=message, runnable=False, runnable_in_lite=False)
+                     for path, message in errors.items()})
     seen_valid_package_ids = set()
-    for path in sorted(deployed):
+    for package in deployed:
+        if not package_is_active(package, catalog.resolve(), pointers):
+            continue
+        manifest, path = package.manifest, package.package_dir
         try:
-            manifest = load_package(path).manifest
             if manifest.package_id in seen_valid_package_ids:
                 packages[manifest.package_id] = dict(error="ambiguous deployed package id", runnable=False, runnable_in_lite=False)
                 continue

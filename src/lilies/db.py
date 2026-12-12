@@ -13,7 +13,8 @@ from typing import Any, Iterable, Iterator, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, validate_call
 
 from .cas import validate_sha256
-from .manifest import NodeType
+from .manifest import (ActivePackages, LoadedPackage, NodeType, ResumeIntegrityError, compute_package_digest,
+                       load_package, registration_digests)
 from .sandbox import SandboxMode
 
 
@@ -59,6 +60,25 @@ CREATE TABLE IF NOT EXISTS registered_adapters (
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS registered_packages (package_dir TEXT PRIMARY KEY NOT NULL);
+CREATE TABLE IF NOT EXISTS active_packages (
+    package_id TEXT PRIMARY KEY NOT NULL,
+    package_version TEXT NOT NULL,
+    package_dir TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS package_versions (
+    package_id TEXT NOT NULL,
+    package_version TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL CHECK(length(archive_sha256)=64 AND archive_sha256 NOT GLOB '*[^0-9a-f]*'),
+    executable_sha256 TEXT NOT NULL CHECK(length(executable_sha256)=64 AND executable_sha256 NOT GLOB '*[^0-9a-f]*'),
+    PRIMARY KEY(package_id,package_version)
+);
+CREATE TABLE IF NOT EXISTS package_installations (
+    package_dir TEXT PRIMARY KEY NOT NULL,
+    package_id TEXT NOT NULL,
+    package_version TEXT NOT NULL,
+    executable_sha256 TEXT NOT NULL CHECK(length(executable_sha256)=64 AND executable_sha256 NOT GLOB '*[^0-9a-f]*')
+);
 CREATE TABLE IF NOT EXISTS copilot_policy (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     copilot_allowed_tools_json TEXT NOT NULL
@@ -210,6 +230,138 @@ class _QuarantineRow(BaseModel):
 
 
 class Database:
+    @staticmethod
+    def active_packages(conn: sqlite3.Connection) -> ActivePackages:
+        selected = {key: (version, path) for key, version, path in conn.execute(
+            "SELECT package_id,package_version,package_dir FROM active_packages")}
+        versions = {(key, version): digest for key, version, digest in conn.execute(
+            "SELECT package_id,package_version,executable_sha256 FROM package_versions")}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='package_installations'").fetchone():
+            pins = conn.execute("SELECT package_dir,package_id,package_version,executable_sha256 FROM package_installations")
+        else:
+            pins = Database._legacy_installations(conn)
+        return ActivePackages(selected, versions, {Path(path): (key, version, digest) for path, key, version, digest in pins})
+
+    @staticmethod
+    def installation_at(conn: sqlite3.Connection, directory: Path) -> Optional[sqlite3.Row]:
+        pin = conn.execute("SELECT package_id,package_version,executable_sha256 FROM package_installations "
+                           "WHERE package_dir=?", (os.path.normcase(str(directory)),)).fetchone()
+        if pin is None:
+            pin = conn.execute("SELECT a.package_id,a.package_version,v.executable_sha256 FROM active_packages a "
+                               "LEFT JOIN package_versions v USING(package_id,package_version) WHERE a.package_dir=?",
+                               (str(directory),)).fetchone()
+        if pin is None and directory.parent.parent.parent.name == ".versions":
+            # Staged imports encode their registered identity in the destination directory.
+            pin = conn.execute("SELECT package_id,package_version,executable_sha256 FROM package_versions "
+                               "WHERE package_id=? AND package_version=?",
+                               (directory.parent.parent.name, directory.parent.name)).fetchone()
+        return pin
+
+    @staticmethod
+    def _legacy_installations(conn: sqlite3.Connection) -> Iterator[tuple[str, str, str, str]]:
+        # Older registries stored version digests and only the currently selected path.
+        for key, active_version, selected in conn.execute(
+                "SELECT package_id,package_version,package_dir FROM active_packages"):
+            active = Path(selected).resolve()
+            staged = active.parent.parent.parent
+            root = staged.parent if staged.name == ".versions" else active.parent
+            for version, digest in conn.execute(
+                    "SELECT package_version,executable_sha256 FROM package_versions WHERE package_id=?", (key,)):
+                if version == active_version:
+                    path = active
+                elif any((root / ".versions" / key / version).glob("*.lilies")):
+                    continue  # The versioned layout already binds both components.
+                else:
+                    # The archive basename can change between releases. Prefer the recorded
+                    # run path, then the executable digest, before using the standard layout.
+                    historical = conn.execute("SELECT DISTINCT package_dir FROM runs WHERE package_id=? "
+                                              "AND package_version=? AND manifest_sha256=? AND package_dir IS NOT NULL",
+                                              (key, version, digest))
+                    path = next((p for (name,) in historical if (p := Path(name)).parent == root), None)
+                    if path is None:
+                        for candidate in root.glob("*.lilies"):
+                            with suppress(OSError, RuntimeError, ValueError):
+                                if compute_package_digest(candidate) == digest:
+                                    path = candidate
+                                    break
+                    if path is None:
+                        path = root / active.name
+                        if path == active:
+                            continue
+                yield os.path.normcase(str(path)), key, version, digest
+
+    @staticmethod
+    def verify_installation(conn: sqlite3.Connection, directory: Path, package_id: str, version: str,
+                            digest: str, *, require_active: bool) -> None:
+        identity = (package_id, version)
+        pin = Database.installation_at(conn, directory)
+        if pin and (tuple(pin[:2]) != identity or pin[2] is not None and pin[2] != digest):
+            raise ResumeIntegrityError("installed version content changed")
+        version_pin = conn.execute("SELECT executable_sha256 FROM package_versions WHERE package_id=? AND package_version=?",
+                                   identity).fetchone()
+        if version_pin and version_pin[0] != digest:
+            raise ResumeIntegrityError("installed version content changed")
+        if require_active:
+            active = conn.execute("SELECT package_version,package_dir FROM active_packages WHERE package_id=?",
+                                  (package_id,)).fetchone()
+            staged = directory.parent.parent.parent.name == ".versions"
+            if (active and (active[0] != version or Path(active[1]) != directory)
+                    or active is None and (staged or version_pin is not None)):
+                raise ResumeIntegrityError("package active version has changed; refresh catalog")
+
+    @staticmethod
+    def load_installation(conn: sqlite3.Connection, directory: Path, *, require_active: bool = False) -> tuple[LoadedPackage, str]:
+        directory = directory.resolve()
+        pin = Database.installation_at(conn, directory)
+        try:
+            package = load_package(directory)
+            digest = compute_package_digest(directory, expected_manifest=package.manifest_sha256)
+        except (ValueError, OSError, RuntimeError) as exc:
+            if pin or conn.execute("SELECT 1 FROM registered_packages WHERE package_dir=?", (str(directory),)).fetchone():
+                raise ResumeIntegrityError("installed version content changed") from exc
+            raise
+        Database.verify_installation(conn, directory, package.manifest.package_id, package.manifest.version,
+                                     digest, require_active=require_active)
+        return package, digest
+
+    @staticmethod
+    def _pin_installation(conn: sqlite3.Connection, package: LoadedPackage, digest: str) -> None:
+        directory = package.package_dir.resolve()
+        identity = (package.manifest.package_id, package.manifest.version)
+        Database.verify_installation(conn, directory, *identity, digest, require_active=False)
+        if conn.execute("SELECT 1 FROM package_installations WHERE package_id=? AND package_version=? AND package_dir<>?",
+                        (*identity, os.path.normcase(str(directory)))).fetchone():
+            raise ValueError("same package version already registered at another path")
+        conn.execute("INSERT OR IGNORE INTO package_installations VALUES (?,?,?,?)",
+                     (os.path.normcase(str(directory)), *identity, digest))
+
+    @staticmethod
+    def register_package(conn: sqlite3.Connection, package: LoadedPackage, *, activate: bool) -> None:
+        archive_digest, digest = registration_digests(package)
+        Database._pin_installation(conn, package, digest)
+        identity = (package.manifest.package_id, package.manifest.version)
+        conn.execute("INSERT OR IGNORE INTO package_versions VALUES (?,?,?,?)", (*identity, archive_digest, digest))
+        conn.execute("INSERT OR IGNORE INTO registered_packages VALUES (?)", (str(package.package_dir),))
+        if activate:
+            Database._set_active(conn, package)
+
+    @staticmethod
+    def pin_installation(conn: sqlite3.Connection, package: LoadedPackage) -> None:
+        digest = compute_package_digest(package.package_dir, expected_manifest=package.manifest_sha256)
+        Database._pin_installation(conn, package, digest)
+
+    @staticmethod
+    def activate_package(conn, package: LoadedPackage):
+        Database.pin_installation(conn, package)
+        Database._set_active(conn, package)
+
+    @staticmethod
+    def _set_active(conn: sqlite3.Connection, package: LoadedPackage) -> None:
+        conn.execute("INSERT INTO active_packages(package_id,package_version,package_dir,updated_at) VALUES (?,?,?,?) "
+                     "ON CONFLICT(package_id) DO UPDATE SET package_version=excluded.package_version,"
+                     "package_dir=excluded.package_dir,updated_at=excluded.updated_at",
+                     (package.manifest.package_id, package.manifest.version, str(package.package_dir), _now()))
+
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path).resolve()
         self._worker = ContextVar("active_run_claim", default=None)
@@ -250,9 +402,14 @@ class Database:
                     conn.execute("ALTER TABLE runs ADD COLUMN lease_expires_at TEXT")
                 if columns and "parent_run_id" not in columns:
                     conn.execute("ALTER TABLE runs ADD COLUMN parent_run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL")
+            migrate_installations = not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='package_installations'").fetchone()
             for statement in _SCHEMA.strip().split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            if migrate_installations:
+                conn.executemany("INSERT OR IGNORE INTO package_installations VALUES (?,?,?,?)",
+                                 self._legacy_installations(conn))
             model_columns = {row["name"] for row in conn.execute("PRAGMA table_info(registered_models)")}
             if "mock_responses_json" not in model_columns:
                 conn.execute("ALTER TABLE registered_models ADD COLUMN mock_responses_json TEXT "
@@ -274,12 +431,19 @@ class Database:
                    manifest_sha256: Optional[str] = None, package_dir: Optional[str] = None,
                    request_snapshot: Optional[dict[str, Any]] = None, claim_token: Optional[str] = None,
                    parent_run_id: Optional[str] = None, reviews: Optional[dict[int, tuple[str, dict[str, Any]]]] = None,
-                   preflight_failure: Optional[tuple[str, NodeType, str]] = None) -> None:
+                   preflight_failure: Optional[tuple[str, NodeType, str]] = None,
+                   fresh_admission: bool = False) -> None:
         started = _now()
         finished = started if status in ("completed", "failed", "interrupted") else None
         with self.connect() as conn:
-            if parent_run_id is not None:
+            if fresh_admission or parent_run_id is not None:
                 conn.execute("BEGIN IMMEDIATE")
+            if fresh_admission:
+                if package_dir is None or manifest_sha256 is None:
+                    raise ValueError("fresh admission requires a package directory and executable digest")
+                self.verify_installation(conn, Path(package_dir).resolve(), package_id, package_version,
+                                         manifest_sha256, require_active=True)
+            if parent_run_id is not None:
                 current = {row["id"]: (row["updated_at"], row["edited_values_json"]) for row in conn.execute(
                     "SELECT id,updated_at,edited_values_json FROM quarantine_rows WHERE run_id=? AND status='reviewed'",
                     (parent_run_id,))}
@@ -420,6 +584,18 @@ class Database:
                 return _decode(conn.execute("SELECT * FROM http_operations WHERE operation_id=?", (operation_id,)).fetchone())
             return None
 
+    def inherit_operation(self, run_id, node_id, operation_id, key, previous_id):
+        with self._worker_write() as conn:
+            cursor = conn.execute(
+                "INSERT INTO http_operations(operation_id,run_id,node_id,operation_key,wire_idempotency_key,"
+                "request_fingerprint,status,receipt_json,updated_at) SELECT ?,?,?,?,wire_idempotency_key,"
+                "request_fingerprint,status,receipt_json,? FROM http_operations WHERE operation_id=? AND node_id=? "
+                "AND run_id=(SELECT parent_run_id FROM runs WHERE run_id=?) ON CONFLICT(operation_id) DO NOTHING",
+                (operation_id, run_id, node_id, key, _now(), previous_id, node_id, run_id))
+            if not cursor.rowcount and not conn.execute(
+                    "SELECT 1 FROM http_operations WHERE operation_id=?", (operation_id,)).fetchone():
+                raise ValueError("missing parent HTTP operation")
+
     def set_operation(self, operation_id: str, status: Literal["sending", "unknown", "completed"],
                       receipt: Any = None) -> None:
         with self._worker_write() as conn:
@@ -427,7 +603,7 @@ class Database:
                          (status, _json(receipt), _now(), operation_id))
 
     def get_run(self, run_id: str, *, compact: bool = False) -> Optional[dict[str, Any]]:
-        columns = ("run_id,package_id,package_version,package_dir,parent_run_id,status,executor_mode,"
+        columns = ("run_id,package_id,package_version,package_dir,manifest_sha256,parent_run_id,status,executor_mode,"
                    "started_at,finished_at,error_message,summary_json") if compact else "*"
         with self.connect(read_only=True) as conn:
             row = conn.execute(f"SELECT {columns} FROM runs WHERE run_id=?", (run_id,)).fetchone()

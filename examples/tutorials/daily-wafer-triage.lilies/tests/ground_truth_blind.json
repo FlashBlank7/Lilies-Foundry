@@ -1,0 +1,358 @@
+{
+  "attribution": {
+    "authors": [
+      "Michael McCann",
+      "Adrian Johnston"
+    ],
+    "changes": "Chronological subsets, selected sensor columns, NaN encoded as null, source-row IDs and ISO timestamps",
+    "doi": "10.24432/C54305",
+    "license": "CC BY 4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "publisher": "UCI Machine Learning Repository",
+    "title": "SECOM",
+    "url": "https://archive.ics.uci.edu/dataset/179/secom",
+    "year": 2008
+  },
+  "labels": {
+    "secom-1226": {
+      "failed": false,
+      "inspected_at": "2008-10-02T00:21:00",
+      "source_row_1_based": 1226
+    },
+    "secom-1227": {
+      "failed": false,
+      "inspected_at": "2008-10-02T00:22:00",
+      "source_row_1_based": 1227
+    },
+    "secom-1228": {
+      "failed": true,
+      "inspected_at": "2008-10-02T03:17:00",
+      "source_row_1_based": 1228
+    },
+    "secom-1229": {
+      "failed": false,
+      "inspected_at": "2008-10-02T03:27:00",
+      "source_row_1_based": 1229
+    },
+    "secom-1230": {
+      "failed": false,
+      "inspected_at": "2008-10-02T04:11:00",
+      "source_row_1_based": 1230
+    },
+    "secom-1231": {
+      "failed": false,
+      "inspected_at": "2008-10-02T04:23:00",
+      "source_row_1_based": 1231
+    },
+    "secom-1232": {
+      "failed": false,
+      "inspected_at": "2008-10-02T04:24:00",
+      "source_row_1_based": 1232
+    },
+    "secom-1233": {
+      "failed": false,
+      "inspected_at": "2008-10-02T06:49:00",
+      "source_row_1_based": 1233
+    },
+    "secom-1234": {
+      "failed": false,
+      "inspected_at": "2008-10-02T07:35:00",
+      "source_row_1_based": 1234
+    },
+    "secom-1235": {
+      "failed": false,
+      "inspected_at": "2008-10-02T07:58:00",
+      "source_row_1_based": 1235
+    },
+    "secom-1236": {
+      "failed": false,
+      "inspected_at": "2008-10-02T08:24:00",
+      "source_row_1_based": 1236
+    },
+    "secom-1237": {
+      "failed": false,
+      "inspected_at": "2008-10-02T08:52:00",
+      "source_row_1_based": 1237
+    },
+    "secom-1238": {
+      "failed": false,
+      "inspected_at": "2008-10-02T08:57:00",
+      "source_row_1_based": 1238
+    },
+    "secom-1239": {
+      "failed": true,
+      "inspected_at": "2008-10-02T09:10:00",
+      "source_row_1_based": 1239
+    },
+    "secom-1240": {
+      "failed": false,
+      "inspected_at": "2008-10-02T09:42:00",
+      "source_row_1_based": 1240
+    },
+    "secom-1241": {
+      "failed": false,
+      "inspected_at": "2008-10-02T10:03:00",
+      "source_row_1_based": 1241
+    },
+    "secom-1242": {
+      "failed": true,
+      "inspected_at": "2008-10-02T14:07:00",
+      "source_row_1_based": 1242
+    },
+    "secom-1243": {
+      "failed": true,
+      "inspected_at": "2008-10-02T14:10:00",
+      "source_row_1_based": 1243
+    },
+    "secom-1244": {
+      "failed": false,
+      "inspected_at": "2008-10-02T14:54:00",
+      "source_row_1_based": 1244
+    },
+    "secom-1245": {
+      "failed": false,
+      "inspected_at": "2008-10-02T15:10:00",
+      "source_row_1_based": 1245
+    },
+    "secom-1246": {
+      "failed": false,
+      "inspected_at": "2008-10-02T15:44:00",
+      "source_row_1_based": 1246
+    },
+    "secom-1247": {
+      "failed": false,
+      "inspected_at": "2008-10-02T15:58:00",
+      "source_row_1_based": 1247
+    },
+    "secom-1248": {
+      "failed": false,
+      "inspected_at": "2008-10-02T16:32:00",
+      "source_row_1_based": 1248
+    },
+    "secom-1249": {
+      "failed": false,
+      "inspected_at": "2008-10-02T16:58:00",
+      "source_row_1_based": 1249
+    },
+    "secom-1250": {
+      "failed": false,
+      "inspected_at": "2008-10-02T17:00:00",
+      "source_row_1_based": 1250
+    },
+    "secom-1261": {
+      "failed": false,
+      "inspected_at": "2008-10-03T00:24:00",
+      "source_row_1_based": 1261
+    },
+    "secom-1262": {
+      "failed": false,
+      "inspected_at": "2008-10-03T00:55:00",
+      "source_row_1_based": 1262
+    },
+    "secom-1263": {
+      "failed": false,
+      "inspected_at": "2008-10-03T02:41:00",
+      "source_row_1_based": 1263
+    },
+    "secom-1264": {
+      "failed": false,
+      "inspected_at": "2008-10-03T03:52:00",
+      "source_row_1_based": 1264
+    },
+    "secom-1265": {
+      "failed": false,
+      "inspected_at": "2008-10-03T03:56:00",
+      "source_row_1_based": 1265
+    },
+    "secom-1266": {
+      "failed": false,
+      "inspected_at": "2008-10-03T04:49:00",
+      "source_row_1_based": 1266
+    },
+    "secom-1267": {
+      "failed": false,
+      "inspected_at": "2008-10-03T05:01:00",
+      "source_row_1_based": 1267
+    },
+    "secom-1268": {
+      "failed": false,
+      "inspected_at": "2008-10-03T05:45:00",
+      "source_row_1_based": 1268
+    },
+    "secom-1269": {
+      "failed": false,
+      "inspected_at": "2008-10-03T06:15:00",
+      "source_row_1_based": 1269
+    },
+    "secom-1270": {
+      "failed": false,
+      "inspected_at": "2008-10-03T08:35:00",
+      "source_row_1_based": 1270
+    },
+    "secom-1271": {
+      "failed": false,
+      "inspected_at": "2008-10-03T09:30:00",
+      "source_row_1_based": 1271
+    },
+    "secom-1272": {
+      "failed": false,
+      "inspected_at": "2008-10-03T11:40:00",
+      "source_row_1_based": 1272
+    },
+    "secom-1273": {
+      "failed": false,
+      "inspected_at": "2008-10-03T12:31:00",
+      "source_row_1_based": 1273
+    },
+    "secom-1274": {
+      "failed": false,
+      "inspected_at": "2008-10-03T18:45:00",
+      "source_row_1_based": 1274
+    },
+    "secom-1275": {
+      "failed": false,
+      "inspected_at": "2008-10-03T19:23:00",
+      "source_row_1_based": 1275
+    },
+    "secom-1276": {
+      "failed": false,
+      "inspected_at": "2008-10-03T19:23:00",
+      "source_row_1_based": 1276
+    },
+    "secom-1277": {
+      "failed": false,
+      "inspected_at": "2008-10-03T20:11:00",
+      "source_row_1_based": 1277
+    },
+    "secom-1278": {
+      "failed": false,
+      "inspected_at": "2008-10-03T20:26:00",
+      "source_row_1_based": 1278
+    },
+    "secom-1279": {
+      "failed": false,
+      "inspected_at": "2008-10-03T20:35:00",
+      "source_row_1_based": 1279
+    },
+    "secom-1280": {
+      "failed": false,
+      "inspected_at": "2008-10-03T20:46:00",
+      "source_row_1_based": 1280
+    },
+    "secom-1281": {
+      "failed": false,
+      "inspected_at": "2008-10-03T21:15:00",
+      "source_row_1_based": 1281
+    },
+    "secom-1282": {
+      "failed": false,
+      "inspected_at": "2008-10-03T21:52:00",
+      "source_row_1_based": 1282
+    },
+    "secom-1283": {
+      "failed": false,
+      "inspected_at": "2008-10-03T22:08:00",
+      "source_row_1_based": 1283
+    },
+    "secom-1284": {
+      "failed": false,
+      "inspected_at": "2008-10-03T22:53:00",
+      "source_row_1_based": 1284
+    },
+    "secom-1285": {
+      "failed": false,
+      "inspected_at": "2008-10-03T23:46:00",
+      "source_row_1_based": 1285
+    },
+    "secom-1286": {
+      "failed": false,
+      "inspected_at": "2008-10-04T00:58:00",
+      "source_row_1_based": 1286
+    },
+    "secom-1287": {
+      "failed": false,
+      "inspected_at": "2008-10-04T01:49:00",
+      "source_row_1_based": 1287
+    },
+    "secom-1288": {
+      "failed": false,
+      "inspected_at": "2008-10-04T02:36:00",
+      "source_row_1_based": 1288
+    },
+    "secom-1289": {
+      "failed": false,
+      "inspected_at": "2008-10-04T03:53:00",
+      "source_row_1_based": 1289
+    },
+    "secom-1290": {
+      "failed": false,
+      "inspected_at": "2008-10-04T04:12:00",
+      "source_row_1_based": 1290
+    },
+    "secom-1291": {
+      "failed": false,
+      "inspected_at": "2008-10-04T04:45:00",
+      "source_row_1_based": 1291
+    },
+    "secom-1292": {
+      "failed": false,
+      "inspected_at": "2008-10-04T09:29:00",
+      "source_row_1_based": 1292
+    },
+    "secom-1293": {
+      "failed": false,
+      "inspected_at": "2008-10-04T15:16:00",
+      "source_row_1_based": 1293
+    },
+    "secom-1294": {
+      "failed": false,
+      "inspected_at": "2008-10-04T16:58:00",
+      "source_row_1_based": 1294
+    },
+    "secom-1295": {
+      "failed": false,
+      "inspected_at": "2008-10-04T18:15:00",
+      "source_row_1_based": 1295
+    },
+    "secom-1296": {
+      "failed": false,
+      "inspected_at": "2008-10-04T18:25:00",
+      "source_row_1_based": 1296
+    },
+    "secom-1297": {
+      "failed": false,
+      "inspected_at": "2008-10-04T18:59:00",
+      "source_row_1_based": 1297
+    },
+    "secom-1298": {
+      "failed": false,
+      "inspected_at": "2008-10-04T19:12:00",
+      "source_row_1_based": 1298
+    },
+    "secom-1299": {
+      "failed": false,
+      "inspected_at": "2008-10-04T19:47:00",
+      "source_row_1_based": 1299
+    },
+    "secom-1300": {
+      "failed": false,
+      "inspected_at": "2008-10-04T19:54:00",
+      "source_row_1_based": 1300
+    },
+    "secom-1301": {
+      "failed": false,
+      "inspected_at": "2008-10-04T20:39:00",
+      "source_row_1_based": 1301
+    },
+    "secom-1302": {
+      "failed": false,
+      "inspected_at": "2008-10-04T22:06:00",
+      "source_row_1_based": 1302
+    },
+    "secom-1303": {
+      "failed": true,
+      "inspected_at": "2008-10-04T23:18:00",
+      "source_row_1_based": 1303
+    }
+  }
+}

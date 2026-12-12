@@ -64,6 +64,7 @@ def _parser():
     install.add_argument("--data-dir", type=Path, required=True)
     install.add_argument("--packages-dir", type=Path, required=True)
     install.add_argument("--base-model-config", type=Path, help="JSON model registration")
+    install.add_argument("--no-activate", action="store_true", help="stage this version without selecting it")
     export = sub.add_parser("export-hf-distill-bundle", help="prepare a transformer training bundle")
     export.add_argument("package", type=Path)
     export.add_argument("--step")
@@ -131,7 +132,8 @@ def main(argv=None):
             result = export_offline_bundle(args.package, args.data_dir, args.bundle_dir, bindings)
         else:
             base = _json_value(args.base_model_config.read_bytes()) if args.base_model_config else None
-            result = import_offline_bundle(args.bundle_dir, args.data_dir, args.packages_dir, base)
+            result = import_offline_bundle(args.bundle_dir, args.data_dir, args.packages_dir, base,
+                                          activate=not args.no_activate)
     except Exception as exc:
         print(json.dumps(dict(error=type(exc).__name__, message=str(exc)), ensure_ascii=True))
         return 1

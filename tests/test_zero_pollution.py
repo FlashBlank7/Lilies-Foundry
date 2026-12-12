@@ -10,7 +10,7 @@ FORBIDDEN_TERMS = (
     b"candidate_allocation", b"interval_trends", b"rolling_forecast", b"answer_comparison",
     b"replenishment", b"catboost", b"shuaijian", b"procurement", b"purchase_order", b"shipment",
     b"t-smoke", b"t_smoke", b"g3-fiber", b"g3_fiber", b"erp", b"kpi", b"sales", b"forecast_models", b"acceptance_pm",
-    b"legal", b"statute", b"contract_review", b"civil_code",
+    b"legal", b"statute", b"contract_review", b"civil_code", b"wafer", b"secom",
 )
 
 

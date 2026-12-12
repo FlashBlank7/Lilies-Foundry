@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,8 @@ from lilies.api import create_app
 from lilies.cas import BlobStore
 from lilies.cli import main
 from lilies.db import Database
-from lilies.manifest import InputSlotSpec
+from lilies.manifest import InputSlotSpec, ResumeIntegrityError
+from lilies.runner import RunRequest, WorkflowRunner
 from lilies.sandbox import SandboxConfig, SandboxExecutor, SandboxMode
 from test_runner import ASSET, SCRIPT, unbound_node, make_package, save_manifest
 
@@ -117,6 +119,363 @@ def test_static_and_catalog(station):
     assert code == 200 and not body["errors"] and Path(info["package_dir"]) == package
     assert [n["id"] for n in info["nodes"]] == ["form", "compute", "finish"]
     assert info["nodes"][0]["config"]["inputs"][0]["sheet_name"] == "Batch"
+
+
+@pytest.fixture
+def staged_install(tmp_path):
+    from foundry.cli import main as import_cli
+    from foundry.compiler import export_offline_bundle
+
+    package, _ = make_package(tmp_path / "source")
+    source_data = tmp_path / "source-data"
+    BlobStore(source_data).ingest_bytes(ASSET)
+    bundle = tmp_path / "bundle"
+    export_offline_bundle(package, source_data, bundle)
+    data, packages = tmp_path / "data", tmp_path / "packages"
+    assert import_cli(["import-bundle", str(bundle), "--data-dir", str(data),
+                       "--packages-dir", str(packages), "--no-activate"]) == 0
+    app = create_app(data, SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV), packages_dir=packages)
+    return app, data, packages
+
+
+@pytest.mark.parametrize("activate_second", [True, False], ids=["default", "staged"])
+def test_directory_registration_selects_run_version(station, activate_second):
+    app, first, db = station
+    doc = json.loads((first / "manifest.json").read_bytes())
+    doc["version"] = "1.0.0"
+    save_manifest(first, doc)
+    second, doc = make_package(first.parent / "incoming")
+    second = second.rename(first.with_name("next.lilies"))
+    doc["version"] = "1.1.0"
+    save_manifest(second, doc)
+
+    packages = "/api/v1/packages"
+    runs = "/api/v1/runs"
+    body = dict(package_id="demo", inputs={"table": [{"v": 5, "n": "A"}]})
+    assert exchange(app, "POST", runs, body)[:2] == (409, {"detail": "ambiguous deployed package id"})
+    assert exchange(app, "POST", packages, {"package_dir": str(first)})[0] == 200
+    payload = {"package_dir": str(second)}
+    if not activate_second:
+        payload["activate"] = False
+    assert exchange(app, "POST", packages, payload)[0] == 200
+    code, listing, _ = exchange(app, "GET", packages)
+    assert code == 200 and not listing["errors"]
+    assert {p["version"]: p["active"] for p in listing["installed_versions"]} == {
+        "1.0.0": not activate_second, "1.1.0": activate_second}
+    active, = listing["packages"]
+    assert active["version"] == ("1.1.0" if activate_second else "1.0.0")
+    code, run, _ = exchange(app, "POST", runs, body)
+    assert code == 200 and run["status"] == "completed"
+    assert db.get_run(run["run_id"])["package_version"] == active["version"]
+    with db.connect(read_only=True) as conn:
+        assert [v for v, in conn.execute("SELECT package_version FROM package_versions WHERE package_id='demo' "
+                                         "ORDER BY package_version")] == ["1.0.0", "1.1.0"]
+    if not activate_second:
+        assert exchange(app, "POST", packages + "/demo/activate", {"version": "1.1.0"})[1]["active_version"] == "1.1.0"
+
+
+def test_same_version_can_only_register_at_one_path(station):
+    app, first, db = station
+    second = shutil.copytree(first, first.with_name("copy.lilies"))
+    endpoint = "/api/v1/packages"
+    for path, status in ((first, 200), (first, 200), (second, 400)):
+        code, response, _ = exchange(app, "POST", endpoint, {"package_dir": str(path)})
+        assert code == status, response
+    assert response["detail"] == "same package version already registered at another path"
+    with db.connect(read_only=True) as conn:
+        assert [Path(p) for p, in conn.execute("SELECT package_dir FROM package_installations")] == [first]
+
+
+def test_first_directory_registration_can_defer_activation(station):
+    from foundry.compiler import export_offline_bundle
+
+    app, package, db = station
+    base = "/api/v1/packages"
+    payload = {"package_dir": str(package)}
+    assert exchange(app, "POST", base, dict(payload, activate="false"))[0] == 400
+    assert exchange(app, "POST", base, dict(payload, activate=False))[0] == 200
+    listing = exchange(app, "GET", base)[1]
+    staged, = listing["installed_versions"]
+    assert listing["packages"] == [] and staged["active"] is False
+    bundle = export_offline_bundle(package, db.db_path.parent, package.parent / "bundle")
+    with db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT archive_sha256 FROM package_versions").fetchone()[0] == bundle["package_archive_sha256"]
+    body = dict(package_dir=str(package), inputs={"table": [{"v": 5, "n": "A"}]})
+    assert exchange(app, "POST", "/api/v1/runs", body)[0] == 409
+    runner = WorkflowRunner.from_data_dir(db.db_path.parent, SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV))
+    with pytest.raises(ResumeIntegrityError, match="active version"):
+        runner.run(RunRequest(**body))
+    assert exchange(app, "POST", base + "/demo/activate", {"version": staged["version"]})[0] == 200
+    assert exchange(app, "POST", "/api/v1/runs", body)[1]["status"] == "completed"
+
+
+def test_first_staged_import_requires_activation(staged_install):
+    app, _, packages = staged_install
+    base = "/api/v1/packages/demo"
+    code, versions, _ = exchange(app, "GET", base + "/versions")
+    staged, = versions["installed_versions"]
+    assert code == 200 and versions["active_version"] is None and staged["active"] is False
+    assert Path(staged["package_dir"]).is_relative_to(packages / ".versions")
+    body = dict(package_dir=staged["package_dir"], inputs={"table": [{"v": 5, "n": "A"}]})
+    runs = "/api/v1/runs"
+    for path in (runs, runs + "/async"):
+        assert exchange(app, "POST", path, body)[0] == 409
+    assert exchange(app, "GET", runs)[1]["runs"] == []
+    code, active, _ = exchange(app, "POST", base + "/activate", {"version": staged["version"]})
+    assert code == 200 and active["active_package_dir"] == staged["package_dir"]
+    code, run, _ = exchange(app, "POST", runs, body)
+    assert code == 200 and run["status"] == "completed"
+
+
+def test_nested_package_absent_from_catalog_cannot_run(tmp_path):
+    root = tmp_path / "packages"
+    package, _ = make_package(root / "nested")
+    data = tmp_path / "data"
+    BlobStore(data).ingest_bytes(ASSET)
+    app = create_app(data, SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV), packages_dir=root)
+    assert exchange(app, "GET", "/api/v1/packages")[1]["installed_versions"] == []
+    runs = "/api/v1/runs"
+    for endpoint in (runs, runs + "/async"):
+        for directory in (package, root):
+            body = dict(package_dir=str(directory), inputs={"table": [{"v": 5, "n": "A"}]})
+            assert exchange(app, "POST", endpoint, body)[0] == 409
+    assert exchange(app, "GET", runs)[1]["runs"] == []
+
+
+@pytest.mark.parametrize("missing_script", [False, True], ids=["edited", "removed"])
+def test_fresh_run_rejects_modified_activated_package(staged_install, missing_script):
+    app, data, _ = staged_install
+    code, active, _ = exchange(app, "POST", "/api/v1/packages/demo/activate", {"version": "1"})
+    assert code == 200
+    package = Path(active["active_package_dir"])
+    script = package / "steps/compute.py"
+    script.chmod(0o644)
+    if missing_script:
+        script.unlink()
+    else:
+        with script.open("a", encoding="utf-8") as stream:
+            stream.write("\n# post-activation edit\n")
+    inputs = {"table": [{"v": 5, "n": "A"}]}
+    runner = WorkflowRunner.from_data_dir(data, SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV))
+    with pytest.raises(ResumeIntegrityError, match="content changed"):
+        runner.run(RunRequest(package_dir=package, inputs=inputs))
+    for endpoint in ("/api/v1/runs", "/api/v1/runs/async"):
+        for selector in (dict(package_dir=str(package)), dict(package_id="demo")):
+            code, error, _ = exchange(app, "POST", endpoint, dict(**selector, inputs=inputs))
+            assert code == 409 and "content changed" in error["detail"]
+    with runner.db.connect(read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
+
+
+def test_version_switch_rejects_stale_runs_and_preserves_review(station):
+    app, first, db = station
+    root = first.parent
+    second, doc = make_package(root / ".versions" / "demo" / "2")
+    doc["version"] = "2"
+    save_manifest(second, doc)
+    base = "/api/v1/packages/demo"
+    runs = "/api/v1/runs"
+    body = dict(inputs={"table": [{"v": 0, "n": "A"}]})
+    status, versions, _ = exchange(app, "GET", base + "/versions")
+    assert status == 200 and versions["active_package_dir"] == str(first)
+    assert {p["version"]: p["active"] for p in versions["installed_versions"]} == {"1": True, "2": False}
+    assert exchange(app, "GET", "/api/v1/packages/missing/versions")[0] == 404
+    assert exchange(app, "POST", base + "/activate", {"version": "3"})[0] == 404
+    assert exchange(app, "POST", base + "/activate", {"version": 2})[0] == 400
+    status, parent, _ = exchange(app, "POST", runs, dict(body, package_dir=str(first)))
+    assert status == 200, parent
+    status, switched, _ = exchange(app, "POST", base + "/activate", {"version": "2"})
+    assert status == 200 and (switched["active_version"], switched["active_package_dir"]) == ("2", str(second))
+    assert exchange(app, "GET", base + "/versions")[1] == switched
+    for endpoint in (runs, runs + "/async"):
+        assert exchange(app, "POST", endpoint, dict(body, package_dir=str(first)))[:2] == (
+            409, {"detail": "package active version has changed; refresh catalog"})
+    assert len(exchange(app, "GET", runs)[1]["runs"]) == 1
+    status, new, _ = exchange(app, "POST", runs, dict(body, package_id="demo"))
+    assert status == 200 and db.get_run(new["run_id"])["package_version"] == "2"
+    review = f"{runs}/{parent['run_id']}/quarantine"
+    row, = exchange(app, "GET", review)[1]
+    assert exchange(app, "PATCH", f"{review}/{row['id']}", {"updates": {"value": 5}})[0] == 200
+    status, child, _ = exchange(app, "POST", review + "/rerun", {})
+    assert status == 200 and db.get_run(child["run_id"])["package_dir"] == str(first)
+    assert exchange(app, "POST", base + "/activate", {"version": "1"})[1] == versions
+    assert exchange(app, "POST", runs, dict(body, package_dir=str(second)))[0] == 409
+
+
+@pytest.mark.parametrize("legacy_registry", [False, True])
+def test_inactive_installation_cannot_change_identity(tmp_path, legacy_registry):
+    from foundry.compiler import export_offline_bundle, import_offline_bundle
+
+    source, doc = make_package(tmp_path / "source")
+    data, packages = tmp_path / "data", tmp_path / "packages"
+    BlobStore(tmp_path).ingest_bytes(ASSET)
+    for version in ("1.0.0", "1.1.0"):
+        doc["version"] = version
+        save_manifest(source, doc)
+        bundle = tmp_path / version
+        export_offline_bundle(source, tmp_path, bundle)
+        import_offline_bundle(bundle, data, packages)
+
+    old = packages / source.name
+    config = SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV)
+    runner = WorkflowRunner.from_data_dir(data, config)
+    with pytest.raises(ResumeIntegrityError, match="active version"):
+        runner.run(RunRequest(package_dir=old, inputs={}))
+    manifest = old / "manifest.json"
+    doc = json.loads(manifest.read_bytes())
+    assert doc["version"] == "1.0.0"
+    doc["package_id"] = "unseen"
+    manifest.chmod(0o644)
+    save_manifest(old, doc)
+    if legacy_registry:
+        with runner.db.connect() as conn:
+            conn.execute("DROP TABLE package_installations")
+
+    app = create_app(data, config, packages_dir=packages)
+    listing = exchange(app, "GET", "/api/v1/packages")[1]
+    assert [(p["package_id"], p["version"]) for p in listing["packages"]] == [("demo", "1.1.0")]
+    assert [Path(e["package_dir"]) for e in listing["errors"]] == [old]
+    with pytest.raises(ResumeIntegrityError, match="content changed"):
+        runner.run(RunRequest(package_dir=old, inputs={}))
+    for endpoint in ("/api/v1/runs", "/api/v1/runs/async"):
+        assert exchange(app, "POST", endpoint, dict(package_dir=str(old), inputs={}))[0] == 409
+    assert runner.db.list_runs() == []
+
+
+def http_batch(root, *, paginated=False, transform="rows", explicit=False):
+    package = root / "alpha.lilies"
+    (package / "steps").mkdir(parents=True)
+    script = (
+        "from pathlib import Path\n"
+        "def main(ctx):\n"
+        "    source = ctx['upstream_outputs']['read']\n"
+        "    assert source['items'] == ctx['inputs']['read']\n"
+        "    rows = [dict(row, _source_row_index=i, quarantined=row['value'] < 1)\n"
+        "            for i, row in reversed(list(enumerate(source['items'])))]\n"
+        "    Path(ctx['output_dir'], 'batch.txt').write_text('batch')\n"
+        f"    return dict(records={transform}, report='batch.txt'"
+        + (", _lilies_source_table='read'" if explicit else "") + ")\n"
+    )
+    (package / "steps/apply.py").write_text(script, encoding="utf8")
+    read = dict(connector_slot="items_api", method="GET", path="/items")
+    if paginated:
+        read["pagination"] = {"page_size": 1}
+    doc = dict(package_id="alpha-batch", version="1.0.0", name="Alpha", connector_slots=[dict(slot="items_api")],
+               output_artifacts=[dict(name="batch", kind="report", path_key="report")], nodes=[
+        dict(id="form", type="input_form", config={}),
+        dict(id="read", type="http_step", depends_on=["form"], config=read),
+        dict(id="apply", type="python_step", depends_on=["read"], config=dict(script="steps/apply.py")),
+        dict(id="gate", type="gate_step", depends_on=["apply"], config=dict(source_step="apply",
+             editable_columns=["value"], conservation_rules=[dict(kind="row_count"), dict(kind="numeric_sum", field="value")])),
+        dict(id="send", type="http_step", depends_on=["gate"], config=dict(connector_slot="items_api", method="POST",
+             path="/write", source_step="gate", outcome_query=dict(path="/check")))])
+    save_manifest(package, doc)
+    return package, doc
+
+
+def bind_http_batch(app, state_path, *, paginated=False, interrupt=False, rows=None):
+    if rows is None:
+        rows = [dict(id="a", value=3), dict(id="b", value=0)]
+    responses = {"GET /items": {"items": rows, "tag": "first"}}
+    if paginated:
+        responses = {f"GET /items?page={i}&page_size=1": dict(rows=[row], total_pages=2)
+                     for i, row in enumerate(rows, 1)}
+    state = dict(responses=responses)
+    if interrupt:
+        state["faults"] = [dict(method="POST", path="/write", fault="post_commit_disconnect")]
+    state_path.write_text(json.dumps(state))
+    code, binding, _ = exchange(app, "POST", "/api/v1/environments/connectors", dict(slot_name="items_api",
+        base_url="http://localhost", transport_mode="mock", mock_state_path=str(state_path),
+        allowed_methods=["GET", "POST"], allowed_path_prefixes=["/items", "/write", "/check"]))
+    assert code == 200, binding
+    return binding
+
+
+@pytest.mark.parametrize("paginated", [False, True])
+def test_frozen_get_review_and_write_receipts(tmp_path, paginated):
+    package, doc = http_batch(tmp_path, paginated=paginated, explicit=paginated)
+    if paginated:
+        doc["nodes"][-1]["config"].update(operation_key_fields=["id"], idempotency_key_template="item:{id}")
+        save_manifest(package, doc)
+    data = tmp_path / "data"
+    app = create_app(data, SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV), packages_dir=tmp_path)
+    db = Database(data / "lilies.db")
+    state_path = tmp_path / "state.json"
+    bind_http_batch(app, state_path, paginated=paginated)
+    code, run, _ = exchange(app, "POST", "/api/v1/runs", dict(package_id="alpha-batch", inputs={}))
+    assert code == 200 and run["quarantine_count"] == 1
+    base = "/api/v1/runs/" + run["run_id"]
+    assert exchange(app, "GET", base + "/artifacts/batch/download")[:2] == (200, b"batch")
+    row, = exchange(app, "GET", base + "/quarantine")[1]
+    assert (row["row_index"], row["source_row_index"]) == (0, 1)
+    review = base + "/quarantine/" + str(row["id"])
+    assert exchange(app, "PATCH", review, {"updates": {"id": "x"}})[0] == 400
+    assert exchange(app, "PATCH", review, {"updates": {"value": 7}})[0] == 200
+    before = json.loads(state_path.read_bytes())
+    state_path.write_text(json.dumps(dict(before, responses={"GET /items": {"items": [{"id": "x", "value": 90}]}})))
+    code, child, _ = exchange(app, "POST", base + "/quarantine/rerun", {})
+    assert code == 200, child
+    assert child["quarantine_count"] == 0 and db.get_run(child["run_id"])["parent_run_id"] == run["run_id"]
+    original, edited = [db.checkpoints(r["run_id"])["read"]["output"] for r in (run, child)]
+    assert original["items"] == [dict(id="a", value=3), dict(id="b", value=0)]
+    assert edited == dict(original, items=[original["items"][0], dict(id="b", value=7)])
+    after = json.loads(state_path.read_bytes())
+    assert after["counts"] == {**before["counts"], "POST /write": 2}
+    assert sorted(r["value"] for r in after["receipts"].values()) == [3, 7]
+    assert len(db.get_operations(child["run_id"])) == 2
+
+
+@pytest.mark.parametrize("tagged", [True, False])
+def test_review_requires_a_unique_get_table(tmp_path, tagged):
+    package, doc = http_batch(tmp_path, transform="[dict(r, _lilies_source_table='read') for r in rows]" if tagged else "rows")
+    _, read, transform, gate, _ = doc["nodes"]
+    doc["nodes"].append(dict(read, id="other"))
+    transform["depends_on"].append("other")
+    if not tagged:
+        gate["config"]["conservation_rules"] = []
+    save_manifest(package, doc)
+    app = create_app(tmp_path / "data", SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV), packages_dir=tmp_path)
+    state = tmp_path / "state.json"
+    bind_http_batch(app, state)
+    code, parent, _ = exchange(app, "POST", "/api/v1/runs", dict(package_id="alpha-batch", inputs={}))
+    assert code == 200, parent
+    path = "/api/v1/runs/" + parent["run_id"] + "/quarantine"
+    row, = exchange(app, "GET", path)[1]
+    assert row["source_row_index"] == (1 if tagged else -1)
+    assert exchange(app, "PATCH", path + "/" + str(row["id"]), {"updates": {"value": 7}})[0] == 200
+    before = state.read_bytes()
+    code, child, _ = exchange(app, "POST", path + "/rerun", {})
+    if tagged:
+        assert code == 200 and child["quarantine_count"] == 0
+        saved = Database(tmp_path / "data/lilies.db").checkpoints(child["run_id"])
+        assert [saved[n]["output"]["items"][1]["value"] for n in ("read", "other")] == [7, 0]
+        assert json.loads(state.read_bytes())["counts"] == {"GET /items": 2, "POST /write": 2}
+    else:
+        assert code == 409
+        assert state.read_bytes() == before and exchange(app, "GET", path)[1][0]["status"] == "reviewed"
+
+
+@pytest.mark.parametrize("transform, failure", [("rows[:1]", "row_count"), ("rows + rows[:1]", "row_count"),
+                                                ("[dict(source['items'][0]), dict(source['items'][0])]", "row_count"),
+                                                ("[dict(r, _source_row_index=0) for r in rows]", "row_count"),
+                                                ("[dict(r, value=1) for r in rows]", "numeric_sum")])
+def test_gate_blocks_preceding_artifact(tmp_path, transform, failure):
+    http_batch(tmp_path, transform=transform)
+    data = tmp_path / "data"
+    app = create_app(data, SandboxConfig(mode=SandboxMode.SUBPROCESS_DEV), packages_dir=tmp_path)
+    state = tmp_path / "state.json"
+    bind_http_batch(app, state, rows=[dict(id="a", value=5), dict(id="b", value=5)])
+    code, error, _ = exchange(app, "POST", "/api/v1/runs", dict(package_id="alpha-batch", inputs={}))
+    assert code == 400 and failure in error["detail"]["error"]
+    run_id = error["detail"]["run_id"]
+    db = Database(data / "lilies.db")
+    assert db.get_run(run_id)["status"] == "failed" and "POST /write" not in json.loads(state.read_bytes())["counts"]
+    artifact, = db.get_artifacts(run_id)
+    for status in ("failed", "interrupted", "running"):
+        db.update_run(run_id, status)
+        for key in (str(artifact["id"]), "batch"):
+            assert exchange(app, "GET", f"/api/v1/runs/{run_id}/artifacts/{key}/download")[0] == 409
+        assert exchange(app, "GET", f"/api/v1/runs/{run_id}/artifacts/missing/download")[0] == 404
 
 
 @pytest.mark.parametrize("background", [False, True])

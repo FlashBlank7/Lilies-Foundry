@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from .environment import ConnectorBinding
 from .copilot import ChatContext, ChatRequest, copilot_health
-from .manifest import load_package
+from .manifest import installed_packages, load_package, package_is_active
 from .model_host import AdapterRegistration, ModelRegistration, probe_model_environment
 from .runner import RunRequest, WorkflowRunner, package_summary
 from .sandbox import SandboxConfig, SandboxMode
@@ -35,8 +35,14 @@ def _parser() -> argparse.ArgumentParser:
     ingest.add_argument("file", type=Path)
     ingest.add_argument("--expected-sha256")
     blob.add_parser("verify").add_argument("sha256")
-    pkg = commands.add_parser("pkg").add_subparsers(dest="operation", required=True)
+    pkg = commands.add_parser("pkg", aliases=["package"]).add_subparsers(dest="operation", required=True)
     pkg.add_parser("validate").add_argument("package_dir", type=Path)
+    for name in ("versions", "activate"):
+        operation = pkg.add_parser(name)
+        operation.add_argument("package_id")
+        operation.add_argument("--packages-dir", type=Path, default=os.getenv("LILIES_PACKAGES_DIR"))
+        if name == "activate":
+            operation.add_argument("version")
     models = commands.add_parser("model").add_subparsers(dest="operation", required=True)
     probe = models.add_parser("probe")
     probe.add_argument("--json", action="store_true")
@@ -91,7 +97,7 @@ def _parser() -> argparse.ArgumentParser:
 def _execute(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "model" and args.operation == "probe":
         return probe_model_environment(args.data_dir, packages_dir=args.packages_dir)
-    if args.command == "pkg":
+    if args.command in ("pkg", "package") and args.operation == "validate":
         return package_summary(args.package_dir)
     config = SandboxConfig(mode=SandboxMode(args.sandbox_mode))
     if args.command == "copilot":
@@ -100,6 +106,23 @@ def _execute(args: argparse.Namespace) -> dict[str, Any]:
         return copilot.chat(ChatRequest(message=args.message, model_id=args.model_id,
                                         context=ChatContext(package_id=args.package_id, run_id=args.run_id)))
     runner = WorkflowRunner.from_data_dir(args.data_dir, config)
+    if args.command in ("pkg", "package"):
+        root = (args.packages_dir or args.data_dir / "packages").resolve()
+        db = runner.db
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE" if args.operation == "activate" else "BEGIN")
+            paths = [Path(p) for p, in conn.execute("SELECT package_dir FROM registered_packages")]
+            installed, errors = installed_packages(root, paths)
+            versions = [p for p in installed if p.manifest.package_id == args.package_id]
+            if args.operation == "activate":
+                matches = [p for p in versions if p.manifest.version == args.version]
+                if len(matches) != 1:
+                    raise ValueError("expected exactly one installed copy of the requested version")
+                db.activate_package(conn, matches[0])
+            pointers = db.active_packages(conn)
+            return dict(installed_versions=[dict(package_id=p.manifest.package_id, version=p.manifest.version,
+                                                 package_dir=str(p.package_dir), active=package_is_active(p, root, pointers))
+                                            for p in versions], errors=errors)
     if args.command == "model":
         if args.operation == "register":
             model = ModelRegistration(**{k: getattr(args, k) for k in ModelRegistration.model_fields})

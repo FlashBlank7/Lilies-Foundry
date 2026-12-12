@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import stat
 import re
+import tarfile
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -463,10 +465,7 @@ def _contained_path(path: Path, directory: Path, *, strict: bool = True) -> Path
     return target
 
 
-def compute_package_digest(package_dir: Path, *, expected_manifest: Optional[str] = None) -> str:
-    """Fingerprint the complete executable contract, including filenames."""
-    root = Path(package_dir)
-    files = []
+def _executable_paths(root: Path):
     pending = [root / name for name in ("steps", "prompts") if (root / name).exists()
                or (root / name).is_symlink()]
     pending.append(root / "manifest.json")
@@ -477,15 +476,49 @@ def compute_package_digest(package_dir: Path, *, expected_manifest: Optional[str
             raise ValueError("linked executable package entry")
         if stat.S_ISDIR(info.st_mode):
             pending.extend(path.iterdir())
-        elif stat.S_ISREG(info.st_mode):
-            files.append(path)
-        else:
+        elif not stat.S_ISREG(info.st_mode):
             raise ValueError("invalid executable package entry")
-    entries = sorted((path.relative_to(root).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
-                     for path in files)
+        yield path, info
+
+
+def _executable_digest(entries: list[tuple[str, str]], expected_manifest: Optional[str]) -> str:
     if expected_manifest is not None and ("manifest.json", expected_manifest) not in entries:
         raise ResumeIntegrityError("package manifest changed")
-    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(sorted(entries), separators=(",", ":")).encode()).hexdigest()
+
+
+def compute_package_digest(package_dir: Path, *, expected_manifest: Optional[str] = None) -> str:
+    """Fingerprint the complete executable contract, including filenames."""
+    root = Path(package_dir)
+    entries = [(path.relative_to(root).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
+               for path, info in _executable_paths(root) if stat.S_ISREG(info.st_mode)]
+    return _executable_digest(entries, expected_manifest)
+
+
+def registration_digests(package: LoadedPackage) -> tuple[str, str]:
+    """Hash the canonical archive and its executable content from the same bytes."""
+    root = package.package_dir
+    digest = hashlib.sha256()
+    entries = []
+
+    class Sink:
+        def write(self, data: bytes) -> int:
+            digest.update(data)
+            return len(data)
+
+    paths = sorted(_executable_paths(root), key=lambda entry: entry[0].relative_to(root).as_posix())
+    with tarfile.open(fileobj=Sink(), mode="w|", format=tarfile.PAX_FORMAT) as archive:
+        for path, status in [(root, root.stat()), *paths]:
+            entry = tarfile.TarInfo(path.relative_to(root.parent).as_posix())
+            if stat.S_ISDIR(status.st_mode):
+                entry.type, entry.mode = tarfile.DIRTYPE, 0o555
+                archive.addfile(entry)
+            else:
+                data = path.read_bytes()
+                entries.append((path.relative_to(root).as_posix(), hashlib.sha256(data).hexdigest()))
+                entry.size, entry.mode = len(data), 0o444
+                archive.addfile(entry, io.BytesIO(data))
+    return digest.hexdigest(), _executable_digest(entries, package.manifest_sha256)
 
 
 def load_package(package_dir: Path, *, expected_sha256: Optional[str] = None) -> LoadedPackage:
@@ -507,3 +540,55 @@ def load_package(package_dir: Path, *, expected_sha256: Optional[str] = None) ->
             if template.exists() and not template.is_file():
                 raise ValueError(f"expected a prompt template file at {template}")
     return LoadedPackage(root, manifest, digest)
+
+
+def installed_packages(root: Path, registered=(), *, confined=True, loader=load_package):
+    """Read both deployment layouts and isolate invalid catalog entries."""
+    packages, errors = [], {}
+    try:
+        root = root.resolve()
+        paths = set(registered).union(root.glob("*.lilies"), root.glob(".versions/*/*/*.lilies"))
+    except (OSError, RuntimeError, ValueError) as exc:
+        return [], {str(root): str(exc)}
+    seen = set()
+    for entry in sorted(paths):
+        try:
+            path = entry.resolve(strict=True)
+            if confined and (path == root or not path.is_relative_to(root)
+                             or not (path / "manifest.json").resolve().is_relative_to(root)):
+                continue
+            if path.is_dir() and path not in seen:
+                packages.append(loader(path))
+                seen.add(path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors[str(entry)] = str(exc)
+    return packages, errors
+
+
+class ActivePackages(dict[str, tuple[str, str]]):
+    """Active pointers plus registered versions that require an explicit selection."""
+
+    def __init__(self, selected: dict[str, tuple[str, str]], versions: dict[tuple[str, str], str],
+                 installations: dict[Path, tuple[str, str, str]]):
+        super().__init__(selected)
+        self.versions = versions
+        self.installations = installations
+
+
+def package_is_active(package: LoadedPackage, root: Path, pointers: dict[str, tuple[str, str]]) -> bool:
+    key, version = package.manifest.package_id, package.manifest.version
+    selected = pointers.get(key)
+    if isinstance(pointers, ActivePackages):
+        pin = pointers.installations.get(package.package_dir)
+        version_digest = pointers.versions.get((key, version))
+        if pin or version_digest:
+            if selected != (version, str(package.package_dir)) or pin and pin[:2] != (key, version):
+                return False
+            try:
+                digest = compute_package_digest(package.package_dir, expected_manifest=package.manifest_sha256)
+            except (OSError, RuntimeError, ValueError):
+                return False
+            return (pin is None or pin[2] == digest) and (version_digest is None or version_digest == digest)
+    if selected is not None:
+        return selected == (version, str(package.package_dir))
+    return not package.package_dir.is_relative_to(root / ".versions")

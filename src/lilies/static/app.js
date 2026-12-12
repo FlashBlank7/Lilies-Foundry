@@ -14,6 +14,9 @@ function light(badge, health) {
   badge.textContent = healthLabels[health.status];
   badge.title = [health.message, health.actual_hash, health.expected_hash].filter(Boolean).join("\n");
 }
+function currentVersion(pkg) {
+  return pkg && catalog.some(p => p.package_dir === pkg.package_dir && p.version === pkg.version);
+}
 async function refreshHealth(pkg) {
   const ticket = ++healthTicket, badge = $("contract-health-badge");
   contractNodes = {}; badge.textContent = pkg ? "读取契约中" : "未选择工作流";
@@ -22,6 +25,10 @@ async function refreshHealth(pkg) {
     item.textContent = "待检查"; item.removeAttribute("data-health"); item.title = "";
   }
   if (!pkg) return;
+  if (!currentVersion(pkg)) {
+    badge.textContent = "历史版本 · v" + pkg.version;
+    return;
+  }
   try {
     const data = await request("/contracts/health?package_id=" + encodeURIComponent(pkg.package_id));
     if (ticket !== healthTicket) return;
@@ -51,12 +58,16 @@ async function request(path, method = "GET", body) {
   const response = await fetch(api + path, {method, headers: body ? {"Content-Type":"application/json"} : {},
     body: body ? JSON.stringify(body) : undefined});
   const data = await response.json();
-  if (!response.ok) throw Error(data.detail?.error || (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)));
+  if (!response.ok) {
+    const error = Error(data.detail?.error || (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)));
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 function handle(action) { return async event => { try { await action(event); } catch (error) { notice(error.message); } }; }
 function buttons() {
-  $("btn-run-workflow").disabled = busy || uploadsPending > 0 || !activePackage;
+  $("btn-run-workflow").disabled = busy || uploadsPending > 0 || !currentVersion(activePackage);
   $("btn-rerun-quarantine").disabled = busy || !reviews.some(r => r.status === "reviewed" || r.dirty.size);
 }
 function renderDag(events = []) {
@@ -285,7 +296,7 @@ function renderResults(run = {}) {
     for (const [key,value] of Object.entries(values)) numbers.append(el("span",node + " / " + key + " · " + value,"pill"));
   }
   const links = $("downloads"); links.replaceChildren();
-  for (const artifact of run.artifacts || []) {
+  for (const artifact of run.status === "completed" ? run.artifacts || [] : []) {
     const link = el("a","↓ " + artifact.name); link.dataset.downloadArtifact = artifact.name;
     link.href = api + "/runs/" + encodeURIComponent(run.run_id) + "/artifacts/" + artifact.id + "/download"; links.append(link);
   }
@@ -349,9 +360,11 @@ function resetView(id) {
 }
 async function observe(id, openPackage = false) {
   const serial = epoch, path = "/runs/" + encodeURIComponent(id);
-  const [run, events] = await Promise.all([request(path + "?compact=true"),request(path + "/events")]);
+  const [run, events] = await Promise.all([
+    request(path + "?compact=true&include_package=" + openPackage), request(path + "/events")
+  ]);
   if (serial !== epoch) return;
-  if (openPackage) setPackage(catalog.find(p => p.package_dir === run.package_dir && p.version === run.package_version));
+  if (openPackage) setPackage(run.package);
   renderResults(run); renderDag(events);
   if (["pending","running"].includes(run.status)) {
     timer = setTimeout(handle(() => observe(id)),450);
@@ -378,7 +391,24 @@ async function start(action) {
   } finally { busy = false; buttons(); }
 }
 $("intake-form").onsubmit = handle(async e => {
-  e.preventDefault(); await start(() => request("/runs/async","POST",payload()));
+  e.preventDefault();
+  const serial = epoch;
+  await start(async () => {
+    try { return await request("/runs/async","POST",payload()); }
+    catch (error) {
+      if (error.status === 409 && serial === epoch) {
+        notice(error.message);
+        const data = await request("/packages");
+        if (serial === epoch) {
+          const id = activePackage?.package_id;
+          resetView(""); $("run-history-select").value = "";
+          showCatalog(data,id);
+          notice(error.message);
+        }
+      }
+      throw error;
+    }
+  });
 });
 $("btn-rerun-quarantine").onclick = handle(() => {
   const id = runId;
@@ -415,15 +445,18 @@ $("copilot-form").onsubmit = handle(async e => {
 });
 $("btn-copilot-guide").onclick = handle(() => askCopilot("填参引导"));
 $("btn-copilot-explain").onclick = handle(() => askCopilot("解释当前异常行"));
+function showCatalog(data, selectedId) {
+  catalog = data.packages;
+  $("package-select").replaceChildren(...catalog.map(p => option(p.name + " · v" + p.version,p.package_dir)));
+  setPackage(catalog.find(p => p.package_id === selectedId) || catalog[0]);
+}
 handle(async () => {
   const [data,health,uploads] = await Promise.all([
     request("/packages"),fetch("/health").then(r => r.json()),request("/uploads"),historyList()
   ]);
   recentUploads = uploads;
   $("mode").textContent = health.sandbox_mode;
-  catalog = data.packages;
-  $("package-select").replaceChildren(...catalog.map(p => option(p.name + " · v" + p.version,p.package_dir)));
-  setPackage(catalog[0]); renderReviews([]);
+  showCatalog(data); renderReviews([]);
   if (data.errors.length) notice(data.errors.map(e => e.error).join(" / "));
   else if (!catalog.length) notice("暂无已部署工作流");
 })();

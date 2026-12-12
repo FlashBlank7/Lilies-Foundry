@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from lilies.cas import BlobStore, canonical_contract_hash, validate_sha256
 from lilies.db import Database
 from lilies.environment import canonical
-from lilies.manifest import NodeType, WorkflowManifest, load_package
+from lilies.manifest import LoadedPackage, NodeType, WorkflowManifest, compute_package_digest, installed_packages, load_package
 from lilies.model_host import (AdapterRegistration, Digest, MockModelRegistration, ModelRegistration,
                                ModelRegistry, Name, _adapter_base_name, _base_model_paths, _json_value, _read_registration,
                                load_adapter_weights, load_projection_base, publish_gguf, verify_gguf)
@@ -495,13 +495,16 @@ def _unpack_delivery(source, destination):
 
 
 def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_packages_dir: Path,
-                          base_model_config: Optional[dict] = None) -> dict:
+                          base_model_config: Optional[dict] = None, *, activate: bool = True) -> dict:
+    if type(activate) is not bool:
+        raise ValueError("activate must be a boolean")
     root = Path(bundle_dir)
     _regular(root)
     if root.is_file():
         with tempfile.TemporaryDirectory() as temp:
             unpacked = _unpack_delivery(root, Path(temp))
-            return import_offline_bundle(unpacked, appliance_data_dir, appliance_packages_dir, base_model_config)
+            return import_offline_bundle(unpacked, appliance_data_dir, appliance_packages_dir, base_model_config,
+                                         activate=activate)
     index = root / "bundle_manifest.json"
     _regular(index)
     manifest = _Bundle.model_validate(_read(index))
@@ -522,9 +525,8 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
     if base_model_config is not None:
         cls = MockModelRegistration if "mock_responses" in base_model_config else ModelRegistration
         base = cls.model_validate(base_model_config)
-    parent = Path(appliance_packages_dir)
-    destination = parent / package.name
-    if destination.resolve().is_relative_to(root.resolve()) or Path(appliance_data_dir).resolve().is_relative_to(root.resolve()):
+    parent = Path(appliance_packages_dir).resolve()
+    if (parent / package.name).resolve().is_relative_to(root.resolve()) or Path(appliance_data_dir).resolve().is_relative_to(root.resolve()):
         raise ValueError("installation overlaps bundle")
     db = Database(Path(appliance_data_dir) / "lilies.db")
     store = BlobStore(appliance_data_dir, create=False)
@@ -559,7 +561,7 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
             dimension = weights["head.weight"].shape[1]
         load_adapter_weights(blobs / binding.blob_sha256, config, dimension)
 
-    def check_destination():
+    def check_destination(destination):
         if not destination.exists() and not destination.is_symlink():
             return
         files = _files(destination)
@@ -568,14 +570,17 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
         if any((destination / name).stat().st_mode & stat.S_IWRITE for name in files):
             raise ValueError("installed package files must be read-only")
 
-    check_destination()
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent) as temp:
         staged = Path(temp) / package.name
         shutil.copytree(package, staged, symlinks=True)
         if _files(staged) != manifest.package_files or _archive_hash(staged) != manifest.package_archive_sha256:
             raise ValueError("package changed during import")
-        load_package(staged, expected_sha256=manifest.manifest_sha256)
+        loaded = load_package(staged, expected_sha256=manifest.manifest_sha256)
+        package_id, version = loaded.manifest.package_id, loaded.manifest.version
+        for component in (package_id, version):
+            if len(_portable_relpath(component, set())) != 1:
+                raise ValueError("invalid package identity component")
         store.directory.mkdir(parents=True, exist_ok=True)
         created = []
         # Serialize imports across the registry commit and filesystem publish.
@@ -583,7 +588,26 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
             lock.execute("BEGIN IMMEDIATE")
             _InstallSchema(conn).init_schema()  # Acquires BEGIN IMMEDIATE.
             add_base, pending, updates, models = _binding_plan(conn, base, manifest.adapter_registrations, pinned_base_sha256)
-            check_destination()
+            paths = [Path(p) for p, in conn.execute("SELECT package_dir FROM registered_packages")]
+            installed, _ = installed_packages(parent, paths)
+            previous = [p for p in installed if p.manifest.package_id == package_id]
+            pin = conn.execute("SELECT archive_sha256 FROM package_versions WHERE package_id=? AND package_version=?",
+                               (package_id, version)).fetchone()
+            if pin and pin[0] != manifest.package_archive_sha256:
+                raise ValueError("different package already installed for this version")
+            matches = [p.package_dir for p in previous if p.manifest.version == version]
+            if len(matches) > 1:
+                raise ValueError("multiple installed copies of the same version")
+            destination = parent / package.name
+            if matches:
+                destination, = matches
+            elif previous or not activate:
+                destination = parent / ".versions" / package_id / version / package.name
+            for directory in destination.relative_to(parent).parents:
+                ancestor = parent / directory
+                if ancestor.exists() or ancestor.is_symlink():
+                    _regular(ancestor)
+            check_destination(destination)
             publish = not destination.exists()
             try:
                 for digest in manifest.blobs:
@@ -613,20 +637,32 @@ def import_offline_bundle(bundle_dir: Path, appliance_data_dir: Path, appliance_
                     path.chmod(0o600)
                     path.unlink()
                 raise
-            if publish:
-                try:
+            published = False
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("INSERT OR IGNORE INTO package_versions VALUES (?,?,?,?)",
+                             (package_id, version, manifest.package_archive_sha256, compute_package_digest(staged)))
+                if publish:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
                     staged.rename(destination)
-                except OSError:
-                    conn.execute("BEGIN IMMEDIATE")
-                    conn.executemany("DELETE FROM registered_adapters WHERE adapter_id=?",
-                                     [(adapter.adapter_id,) for adapter in pending])
-                    for new, old in updates:
-                        conn.execute("UPDATE registered_adapters SET adapter_metadata_json=? WHERE slot_name=?",
-                                     (json.dumps(old.adapter_metadata), old.slot_name))
-                    if add_base:
-                        conn.execute("DELETE FROM registered_models WHERE model_id=? AND NOT EXISTS "
-                                     "(SELECT 1 FROM registered_adapters WHERE base_model_id=?)",
-                                     (base.model_id, base.model_id))
-                    conn.commit()
-                    raise
+                    published = True
+                if activate:
+                    db.activate_package(conn, LoadedPackage(destination, loaded.manifest, loaded.manifest_sha256))
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                if published:
+                    destination.rename(staged)
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany("DELETE FROM registered_adapters WHERE adapter_id=?",
+                                 [(adapter.adapter_id,) for adapter in pending])
+                for new, old in updates:
+                    conn.execute("UPDATE registered_adapters SET adapter_metadata_json=? WHERE slot_name=?",
+                                 (json.dumps(old.adapter_metadata), old.slot_name))
+                if add_base:
+                    conn.execute("DELETE FROM registered_models WHERE model_id=? AND NOT EXISTS "
+                                 "(SELECT 1 FROM registered_adapters WHERE base_model_id=?)",
+                                 (base.model_id, base.model_id))
+                conn.commit()
+                raise
     return manifest.model_dump(exclude_none=True)
